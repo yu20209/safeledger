@@ -2,6 +2,7 @@ package com.safeledger.bankmcpserver.tools;
 
 import com.safeledger.bankmcpserver.audit.AuditLog;
 import com.safeledger.bankmcpserver.bank.BankApiException;
+import com.safeledger.bankmcpserver.business.BusinessRepository;
 import com.safeledger.bankmcpserver.common.CorrelationIdFilter;
 import com.safeledger.bankmcpserver.common.Json;
 import com.safeledger.bankmcpserver.identity.CallerIdentity;
@@ -12,8 +13,11 @@ import io.micrometer.observation.ObservationRegistry;
 import io.modelcontextprotocol.common.McpTransportContext;
 import io.modelcontextprotocol.spec.McpSchema.CallToolResult;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 import java.util.function.Function;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -23,20 +27,30 @@ import org.springframework.stereotype.Component;
 /**
  * Wraps every tool call: identity from the transport context only, rate and session limits, audit,
  * and turning failures into clear error results the model can relay.
+ *
+ * <p>Also auto-snapshots read tools that return entity lists (list_payees, list_accounts,
+ * list_cards) so later write operations can bind an index referent ("first payee") to the
+ * concrete entity ID it referred to.
  */
 @Component
 public class ToolRunner {
 
   private static final Logger log = LoggerFactory.getLogger(ToolRunner.class);
 
+  private static final List<String> SNAPSHOT_TOOLS = List.of(
+      "list_payees", "list_accounts", "list_cards");
+
   private final LimitService limits;
   private final AuditLog audit;
   private final ObservationRegistry observations;
+  private final BusinessRepository businessRepo;
 
-  public ToolRunner(LimitService limits, AuditLog audit, ObservationRegistry observations) {
+  public ToolRunner(LimitService limits, AuditLog audit, ObservationRegistry observations,
+                    BusinessRepository businessRepo) {
     this.limits = limits;
     this.audit = audit;
     this.observations = observations;
+    this.businessRepo = businessRepo;
   }
 
   public CallToolResult read(
@@ -103,6 +117,11 @@ public class ToolRunner {
       }
       Object result = body.apply(caller);
       audit.toolCall(caller, tool, arguments, "OK", null, elapsedMs(started));
+      // Auto-snapshot entity-list read tools for BusinessState referential binding.
+      // The result may be a Java record; Json round-trips it to Map for uniform extraction.
+      Object snapshotPayload = result instanceof Map ? result
+          : Json.read(Json.write(result), Map.class);
+      maybeSnapshot(caller, tool, snapshotPayload);
       return CallToolResult.builder().addTextContent(Json.write(result)).build();
     } catch (ToolError e) {
       observation.lowCardinalityKeyValue("outcome", e.code());
@@ -142,5 +161,72 @@ public class ToolRunner {
 
   private static long elapsedMs(long startedNanos) {
     return (System.nanoTime() - startedNanos) / 1_000_000;
+  }
+
+  /** After a successful entity-list read, persist an ordered snapshot so that later a referent
+   *  ("first payee") can be bound to the exact entity the customer was shown. Safe to call on
+   *  non-list tools — they are filtered out by name. Never throws; snapshot failures are logged
+   *  but never block the tool result. */
+  @SuppressWarnings("unchecked")
+  private void maybeSnapshot(CallerIdentity caller, String tool, Object result) {
+    log.info("[SNAPSHOT-TRY] tool={} inSnapshotList={} isMap={}",
+        tool, SNAPSHOT_TOOLS.contains(tool), result instanceof Map);
+    if (!SNAPSHOT_TOOLS.contains(tool) || !(result instanceof Map)) return;
+    try {
+      Map<String, Object> map = (Map<String, Object>) result;
+      List<?> items = (List<?>) map.get("items");
+      if (items == null || items.isEmpty()) return;
+
+      String entityKey = tool.replace("list_", "").replace("s", ""); // payees → payee, accounts→account, cards→card
+      // Normalize: list_payees → payee, list_accounts → account, list_cards → card
+      entityKey = switch (tool) {
+        case "list_payees" -> "payee";
+        case "list_accounts" -> "account";
+        case "list_cards" -> "card";
+        default -> tool;
+      };
+
+      List<UUID> ids = new ArrayList<>();
+      List<String> names = new ArrayList<>();
+      for (Object item : items) {
+        if (!(item instanceof Map)) continue;
+        Map<String, Object> itemMap = (Map<String, Object>) item;
+        Object idObj = itemMap.get("id");
+        if (idObj == null) continue;
+        ids.add(UUID.fromString(idObj.toString()));
+        // Try to extract a display name for correlation:
+        // payees have untrusted_text.name, accounts have type, cards have last4+network
+        String displayName = switch (entityKey) {
+          case "payee" -> {
+            Object ut = itemMap.get("untrusted_text");
+            if (ut instanceof Map) {
+              Object name = ((Map<String, Object>) ut).get("name");
+              if (name != null) yield name.toString();
+            }
+            yield itemMap.get("maskedAccount") != null ? itemMap.get("maskedAccount").toString() : "";
+          }
+          case "account" -> {
+            String type = itemMap.get("type") != null ? itemMap.get("type").toString() : "Account";
+            String cur = itemMap.get("currency") != null ? itemMap.get("currency").toString() : "";
+            yield type + (cur.isEmpty() ? "" : " " + cur);
+          }
+          case "card" -> {
+            String last4 = itemMap.get("last4") != null ? "****" + itemMap.get("last4") : "";
+            String net = itemMap.get("network") != null ? itemMap.get("network").toString() : "";
+            yield last4 + " " + net;
+          }
+          default -> "";
+        };
+        names.add(displayName);
+      }
+      businessRepo.insertSnapshot(
+          caller.customerId(), caller.sessionId(), tool,
+          map, entityKey,
+          ids.toArray(new UUID[0]), names.toArray(new String[0]),
+          Instant.now());
+      log.debug("Snapshot stored: tool={} entityKey={} count={}", tool, entityKey, ids.size());
+    } catch (Exception e) {
+      log.warn("Snapshot failed silently for tool={}: {}", tool, e.getMessage());
+    }
   }
 }
