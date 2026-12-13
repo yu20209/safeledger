@@ -23,6 +23,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.stream.Collectors;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -62,6 +63,7 @@ import org.springframework.stereotype.Service;
 public class AgentService {
 
   private static final Logger log = LoggerFactory.getLogger(AgentService.class);
+  private static final int TURN_LOCK_STRIPES = 256;
 
   static final String TIMEOUT_REPLY =
       "Sorry, that took too long. Please try again, or ask in a simpler way.";
@@ -113,6 +115,12 @@ public class AgentService {
   private final AgentProperties.Cost cost;
   private final ExecutorService turns = Executors.newVirtualThreadPerTaskExecutor();
 
+  /**
+   * Serializes turns for one browser session. Stripes keep the lock table bounded while avoiding
+   * shared mutable chat memory and action snapshots from interleaving for the same customer.
+   */
+  private final ReentrantLock[] turnLocks = new ReentrantLock[TURN_LOCK_STRIPES];
+
   public AgentService(
       ChatModel chatModel,
       SessionMcpClients mcpClients,
@@ -128,6 +136,9 @@ public class AgentService {
     this.canaries = canaries;
     this.observations = observations;
     this.cost = properties.cost();
+    for (int i = 0; i < TURN_LOCK_STRIPES; i++) {
+      turnLocks[i] = new ReentrantLock();
+    }
     this.mcpClients = mcpClients;
     this.actions = actions;
     this.guardrail = guardrail;
@@ -149,6 +160,17 @@ public class AgentService {
   }
 
   public TurnResult turn(CustomerSession session, String message) {
+    ReentrantLock lock =
+        turnLocks[Math.floorMod(session.sessionId().hashCode(), TURN_LOCK_STRIPES)];
+    lock.lock();
+    try {
+      return turnLocked(session, message);
+    } finally {
+      lock.unlock();
+    }
+  }
+
+  private TurnResult turnLocked(CustomerSession session, String message) {
     Set<UUID> before = actionIds(session);
     String correlationId = MDC.get(BrowserRequestFilter.MDC_KEY);
     // The turn runs on its own thread, so the request's span is passed on explicitly; model calls,
