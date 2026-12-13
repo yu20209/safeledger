@@ -6,7 +6,7 @@ const log = fs.createWriteStream('d:\\IDEA\\workplace\\safeledger\\mcp.log', { f
 const err = fs.createWriteStream('d:\\IDEA\\workplace\\safeledger\\mcp-err.log', { flags: 'a' });
 const out = fs.createWriteStream('d:\\IDEA\\workplace\\safeledger\\mcp-out.log', { flags: 'a' });
 
-const env = { ...process.env, IDENTITY_HMAC_SECRET: 'REMOVED_HMAC_SECRET', BANK_API_URL: 'http://localhost:8081' };
+const env = { ...process.env, IDENTITY_HMAC_SECRET: process.env.IDENTITY_HMAC_SECRET || 'REMOVED_SET_YOUR_OWN', BANK_API_URL: 'http://localhost:8081' };
 const child = spawn('java', ['-jar', jar], { env, detached: true });
 child.stdout.pipe(out);
 child.stderr.pipe(err);

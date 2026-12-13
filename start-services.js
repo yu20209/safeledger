@@ -13,12 +13,12 @@ const services = [
   {
     name: 'mcp', port: 8082,
     jar: `${BASE}\\bank-mcp-server\\target\\bank-mcp-server-0.1.0-SNAPSHOT.jar`,
-    env: { JAVA_HOME: 'D:\\jdk', MCP_DB_URL: 'jdbc:postgresql://127.0.0.1:5432/safeledger_mcp', MCP_DB_USERNAME: 'postgres', MCP_DB_PASSWORD: 'REMOVED_DB_PASSWORD', BANK_API_URL: 'http://localhost:8081', IDENTITY_HMAC_SECRET: 'REMOVED_HMAC_SECRET' }
+    env: { JAVA_HOME: 'D:\\jdk', MCP_DB_URL: 'jdbc:postgresql://127.0.0.1:5432/safeledger_mcp', MCP_DB_USERNAME: 'postgres', MCP_DB_PASSWORD: 'REMOVED_SET_YOUR_OWN', BANK_API_URL: 'http://localhost:8081', IDENTITY_HMAC_SECRET: 'REMOVED_SET_YOUR_OWN' }
   },
   {
     name: 'agent', port: 8080,
     jar: `${BASE}\\agent-service\\target\\agent-service-0.1.0-SNAPSHOT.jar`,
-    env: { JAVA_HOME: 'D:\\jdk', MCP_SERVER_URL: 'http://localhost:8082', IDENTITY_HMAC_SECRET: 'REMOVED_HMAC_SECRET', SAFELEDGER_CHAT_MODEL: 'deepseek', DEEPSEEK_API_KEY: 'REMOVED_DEEPSEEK_API_KEY', DEEPSEEK_MODEL: 'deepseek-chat', BEDROCK_GUARDRAIL_ENABLED: 'false' }
+    env: { JAVA_HOME: 'D:\\jdk', MCP_SERVER_URL: 'http://localhost:8082', IDENTITY_HMAC_SECRET: 'REMOVED_SET_YOUR_OWN', SAFELEDGER_CHAT_MODEL: 'deepseek', DEEPSEEK_API_KEY: 'REMOVED_SET_YOUR_OWN', DEEPSEEK_MODEL: 'deepseek-chat', BEDROCK_GUARDRAIL_ENABLED: 'false' }
   }
 ];
 
