@@ -13,6 +13,7 @@ public record SafeLedgerProperties(
     Actions actions,
     Limits limits,
     Provenance provenance,
+    String internalRoleSecret,
     String timezone) {
 
   private static final int MIN_SECRET_BYTES = 32;

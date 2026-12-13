@@ -143,12 +143,19 @@ public class PendingActionRepository {
         Timestamp.from(now));
   }
 
-  /** UNKNOWN and REVIEW_REQUIRED actions that still have a chance to be reconciled. */
-  public List<PendingAction> findUnknown() {
+  /** UNKNOWN actions eligible for reconciliation, bounded by limit so one sweep never scans
+   *  the entire table. REVIEW_REQUIRED is intentionally excluded — those need a human.
+   *  CONFIRMED + older than 5 minutes is also pulled in for "server died mid-execution" recovery. */
+  public List<PendingAction> findUnknown(int limit, Instant now) {
     return jdbc.query(
-        "select * from pending_action where status = 'UNKNOWN' or status = 'REVIEW_REQUIRED'"
-            + " order by updated_at asc",
-        MAPPER);
+        "select * from pending_action"
+            + " where status = 'UNKNOWN'"
+            + "   or (status = 'CONFIRMED' and confirmed_at < ? and executed_at is null)"
+            + " order by updated_at asc nulls last, created_at asc"
+            + " limit ?",
+        MAPPER,
+        Timestamp.from(now.minusSeconds(300L)),
+        limit);
   }
 
   /** Flip an UNKNOWN action to EXECUTED / FAILED / REVIEW_REQUIRED, guarded by status. */
@@ -195,7 +202,7 @@ public class PendingActionRepository {
         jdbc.queryForObject(
             "select coalesce(sum(amount), 0) from pending_action where customer_id = ?"
                 + " and tool_name = 'request_transfer' and created_at >= ?"
-                + " and (status in ('CONFIRMED', 'EXECUTED')"
+                + " and (status in ('CONFIRMED', 'EXECUTED', 'UNKNOWN', 'REVIEW_REQUIRED')"
                 + " or (status = 'PENDING' and expires_at > ? and session_id <> ?))",
             BigDecimal.class,
             customerId,

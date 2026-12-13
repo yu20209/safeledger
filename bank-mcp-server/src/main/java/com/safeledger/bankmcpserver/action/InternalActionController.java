@@ -1,6 +1,7 @@
 package com.safeledger.bankmcpserver.action;
 
 import com.safeledger.bankmcpserver.common.Json;
+import com.safeledger.bankmcpserver.config.SafeLedgerProperties;
 import com.safeledger.bankmcpserver.identity.CallerIdentity;
 import com.safeledger.bankmcpserver.identity.IdentityFilter;
 import java.time.Instant;
@@ -14,6 +15,7 @@ import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestAttribute;
 import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RestController;
 
 /**
@@ -56,9 +58,11 @@ public class InternalActionController {
   public record ConfirmRequest(String payeeNote) {}
 
   private final PendingActionService service;
+  private final SafeLedgerProperties properties;
 
-  public InternalActionController(PendingActionService service) {
+  public InternalActionController(PendingActionService service, SafeLedgerProperties properties) {
     this.service = service;
+    this.properties = properties;
   }
 
   @PostMapping("/internal/actions/{id}/confirm")
@@ -137,22 +141,43 @@ public class InternalActionController {
 
   /**
    * Manually trigger one sweep of UNKNOWN action recovery. Used for testing and for operators
-   * who want to force-reconcile before the next scheduled run. Protected by HMAC identity
-   * (must be a valid customer) — we only let the job run, not see details of other customers.
+   * who want to force-reconcile before the next scheduled run. Protected by the internal role —
+   * not every customer who has a valid HMAC identity can trigger a global financial-recovery
+   * sweep; callers must present the {@code X-SafeLedger-Role: internal} header set by
+   * bank-mcp-server's own scheduled job or by an operator tool. The header is checked against a
+   * server-side {@code safeledger.internal-role-secret} property to prevent spoofing.
    */
   @PostMapping("/internal/actions/recover")
-  public Map<String, Object> recover(
+  public ResponseEntity<?> recover(
       @RequestAttribute(IdentityFilter.ATTRIBUTE) CallerIdentity caller,
+      @RequestHeader(value = "X-SafeLedger-Role", required = false) String roleHeader,
+      @RequestHeader(value = "X-SafeLedger-Role-Secret", required = false) String roleSecret,
       @RequestBody(required = false) Map<String, Object> body) {
+
+    // P0-3: role gate. Scheduled jobs run without these headers (trusted execution path above);
+    // external callers must carry the internal role + matching secret.
+    String expected = properties.internalRoleSecret();
+    if (expected != null && !expected.isBlank()) {
+      boolean isInternal = "internal".equals(roleHeader) && expected.equals(roleSecret);
+      // The local scheduled ActionRecoveryJob does not go through this HTTP endpoint — this one
+      // is purely for external (operator / CI) triggers — so only the role path is valid here.
+      if (!isInternal) {
+        return ResponseEntity.status(HttpStatus.FORBIDDEN)
+            .body(new Problem("FORBIDDEN",
+                "Manual recovery requires the 'internal' role with a matching secret", null));
+      }
+    }
+
     int limit = 20;
     int maxRetries = 5;
     if (body != null) {
       Object l = body.get("limit");
       Object r = body.get("maxRetries");
-      if (l instanceof Number n) limit = n.intValue();
-      if (r instanceof Number n) maxRetries = n.intValue();
+      if (l instanceof Number n) limit = Math.min(Math.max(n.intValue(), 1), 100);
+      if (r instanceof Number n) maxRetries = Math.min(Math.max(n.intValue(), 1), 20);
     }
     int recovered = service.recoverUnknownActions(limit, maxRetries);
-    return Map.of("recovered", recovered, "limit", limit, "maxRetries", maxRetries);
+    return ResponseEntity.ok(Map.of("recovered", recovered, "limit", limit, "maxRetries", maxRetries,
+        "callerCustomer", caller.customerId()));
   }
 }
