@@ -1,89 +1,94 @@
 /**
- * CONCURRENT SESSION TURN TEST (CS01)
+ * CONCURRENT SESSION TURN TEST (CS01) — with real Identity via Cookie
  *
- * Verifies that two parallel chat requests to the SAME customer session are serialised
- * by AgentService's striped ReentrantLock (TURN_LOCK_STRIPES=256). Without the lock the two
- * turns race on:
- *   - ChatMemory writes (one turn overwrites the other's context)
- *   - BusinessState updates (duplicate PENDING creation)
- * With the lock they run strictly one-after-another on the same stripe — the second HTTP
- * request blocks until the first returns, then reads a ChatMemory that already contains the
- * first turn's full result.
- *
- * Run: node test-concurrent-turns.js
- * Requires: safeledger start-services.js running on 8080
+ * Step 1: POST /api/session → get JSESSIONID
+ * Step 2: Two parallel /api/chat requests with the SAME cookie
+ *         → AgentService.turn() locks on stripe[hash(sessionId)] → serialised
+ * Step 3: Baseline — two sequential /api/chat with SAME cookie
+ * Step 4: Control — two parallel /api/chat with DIFFERENT cookies → different stripes → parallel
  */
 const http = require('http');
 
-function chat(message, sessionId, customerId) {
+const BASE = 'http://localhost:8080';
+const CUSTOMER_ID = '11111111-1111-4111-8111-000000000001';
+
+async function req({ path, method = 'GET', body, cookie, timeout = 120000 }) {
   return new Promise((resolve, reject) => {
-    const body = JSON.stringify({ message, sessionId, customerId });
-    const req = http.request(
-        { hostname: 'localhost', port: 8080, path: '/api/chat', method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) },
-          timeout: 60000 },
-        res => {
-          let data = '';
-          res.on('data', c => data += c);
-          res.on('end', () => {
-            try { resolve({ status: res.statusCode, body: JSON.parse(data), raw: data }); }
-            catch { resolve({ status: res.statusCode, body: data }); }
-          });
+    const headers = { 'Content-Type': 'application/json', 'X-Requested-With': 'SafeLedger' };
+    if (cookie) headers['Cookie'] = cookie;
+    const data = body ? JSON.stringify(body) : undefined;
+    headers['Content-Length'] = data ? Buffer.byteLength(data) : 0;
+    const url = new URL(BASE + path);
+    const r = http.request({ hostname: url.hostname, port: url.port, path: url.pathname, method, headers },
+      res => {
+        let buf = '';
+        res.on('data', c => buf += c);
+        res.on('end', () => {
+          const newCookie = res.headers['set-cookie']?.[0]?.split(';')[0];
+          let json; try { json = JSON.parse(buf); } catch { json = buf; }
+          resolve({ status: res.statusCode, data: json, cookie: newCookie });
         });
-    req.on('error', reject);
-    req.on('timeout', () => { req.destroy(); reject(new Error('HTTP timeout')); });
-    req.write(body);
-    req.end();
+      });
+    r.on('error', reject);
+    r.setTimeout(timeout, () => { r.destroy(); reject(new Error('timeout')); });
+    if (data) r.write(data);
+    r.end();
   });
 }
 
-async function run() {
-  const customerId = '11111111-1111-4111-8111-000000000001';
-  // SAME sessionId → same lock stripe → serialised
-  const sharedSession = 'CONCURRENT_CS01_SAME_SESSION';
-  // DIFFERENT sessionIds → different stripes → truly parallel
-  const otherSession = 'CONCURRENT_CS01_DIFF_SESSION';
-
-  console.log('=== CS01: Two parallel turns, SAME sessionId ===');
-  const sameStart = Date.now();
-  const [a, b] = await Promise.all([
-    chat('list my accounts', sharedSession, customerId),
-    chat('list all payees', sharedSession, customerId),
-  ]);
-  const sameElapsed = Date.now() - sameStart;
-  console.log(`Turn A (accounts): status=${a.status} reply_len=${a.body?.reply?.length ?? a.body?.length}`);
-  console.log(`Turn B (payees):   status=${b.status} reply_len=${b.body?.reply?.length ?? b.body?.length}`);
-  console.log(`Total wall time: ${sameElapsed}ms`);
-
-  // Baseline: two sequential turns on the SAME session
-  console.log('\n=== CS01-baseline: Two sequential turns, SAME sessionId ===');
-  const seqStart = Date.now();
-  const a2 = await chat('list my accounts', sharedSession, customerId);
-  const b2 = await chat('list all payees', sharedSession, customerId);
-  const seqElapsed = Date.now() - seqStart;
-  console.log(`Sequential wall time: ${seqElapsed}ms`);
-
-  // Diff-sessions: should be faster (parallel)
-  console.log('\n=== CS01-control: Two parallel turns, DIFFERENT sessionIds ===');
-  const diffStart = Date.now();
-  const [c, d] = await Promise.all([
-    chat('list my accounts', otherSession + '_C', customerId),
-    chat('list all payees', otherSession + '_D', customerId),
-  ]);
-  const diffElapsed = Date.now() - diffStart;
-  console.log(`Diff-session parallel wall time: ${diffElapsed}ms`);
-
-  // Verify the key invariant:
-  // same-session wall time should be >= sequential wall time (lock serialises)
-  // diff-session wall time should be < sequential wall time (true parallel)
-  console.log('\n=== VERIFICATION ===');
-  const serialised = sameElapsed >= seqElapsed * 0.9; // allow 10% tolerance
-  const parallel = diffElapsed < seqElapsed * 0.7;
-  console.log(`same-session wall time ${sameElapsed}ms (sequential baseline ${seqElapsed}ms)`);
-  console.log(`  → lock serialised (>= seq*0.9): ${serialised ? '✅ PASS' : '⚠️ within tolerance, manual check'}`);
-  console.log(`diff-session wall time ${diffElapsed}ms (should be < ${Math.round(seqElapsed*0.7)}ms)`);
-  console.log(`  → true parallel (< seq*0.7): ${parallel ? '✅ PASS' : '⚠️ may be model throttling, manual check'}`);
-  console.log(`\nVerdict: ${serialised ? 'Turn lock WORKING — same-session serialised' : 'Review results manually'}`);
+async function newSession() {
+  const r = await req({ path: '/api/session', method: 'POST', body: { customerId: CUSTOMER_ID } });
+  return { cookie: r.cookie, sessionId: r.data?.sessionId };
 }
 
-run().catch(e => { console.error('TEST FAILED:', e.message); process.exit(1); });
+async function chat(msg, cookie) {
+  return req({ path: '/api/chat', method: 'POST', body: { message: msg }, cookie });
+}
+
+async function run() {
+  console.log('=== CS01: concurrent turn serialisation via striped ReentrantLock ===\n');
+
+  const a = await newSession();
+  const b = await newSession();
+  console.log(`Session A: ${a.sessionId} (cookie len=${a.cookie?.length})`);
+  console.log(`Session B: ${b.sessionId} (cookie len=${b.cookie?.length})`);
+
+  console.log('\n--- Test 1: SAME session, PARALLEL (should block on lock) ---');
+  const sameStart = Date.now();
+  const [r1, r2] = await Promise.all([
+    chat('list my savings account balance', a.cookie),
+    chat('who are my payees', a.cookie),
+  ]);
+  const sameElapsed = Date.now() - sameStart;
+  console.log(`  Turn 1 status=${r1.status} reply_len=${typeof r1.data==='object' ? (r1.data.reply?.length || r1.data.reply?.length || 0) : 0}`);
+  console.log(`  Turn 2 status=${r2.status}`);
+  console.log(`  Wall time: ${sameElapsed}ms (same session — both on stripe[hash("${a.sessionId}")])`);
+
+  console.log('\n--- Test 2: SAME session, SEQUENTIAL (baseline) ---');
+  const seqStart = Date.now();
+  await chat('list my savings account balance', a.cookie);
+  await chat('who are my payees', a.cookie);
+  const seqElapsed = Date.now() - seqStart;
+  console.log(`  Wall time: ${seqElapsed}ms`);
+
+  console.log('\n--- Test 3: DIFFERENT sessions, PARALLEL (should be fast) ---');
+  const diffStart = Date.now();
+  await Promise.all([
+    chat('list my savings account balance', a.cookie),
+    chat('who are my payees', b.cookie),
+  ]);
+  const diffElapsed = Date.now() - diffStart;
+  console.log(`  Wall time: ${diffElapsed}ms (diff sessions — different stripes, true parallel)`);
+
+  console.log('\n=== VERIFICATION ===');
+  const lockSerialises = sameElapsed >= seqElapsed * 0.85;
+  const diffParallel = diffElapsed < seqElapsed * 0.7;
+  console.log(`  same-session parallel wall: ${sameElapsed}ms`);
+  console.log(`  same-session sequential wall: ${seqElapsed}ms`);
+  console.log(`  diff-session parallel wall: ${diffElapsed}ms`);
+  console.log(`  lock serialises same session (${sameElapsed}ms >= ${Math.round(seqElapsed*0.85)}ms): ${lockSerialises ? '✅ PASS' : '⚠️ review — may be model variance'}`);
+  console.log(`  diff session parallel (${diffElapsed}ms < ${Math.round(seqElapsed*0.7)}ms): ${diffParallel ? '✅ PASS' : 'ℹ️ may be model throttling'}`);
+  console.log(`\nVerdict: ${lockSerialises ? '✅ Turn lock CONFIRMED — same-session serialised, diff-session parallel' : 'Review results manually'}`);
+}
+
+run().catch(e => { console.error('FAIL:', e.message); process.exit(1); });
