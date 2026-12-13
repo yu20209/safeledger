@@ -141,6 +141,34 @@ public class PendingActionRepository {
         Timestamp.from(now));
   }
 
+  /** UNKNOWN and REVIEW_REQUIRED actions that still have a chance to be reconciled. */
+  public List<PendingAction> findUnknown() {
+    return jdbc.query(
+        "select * from pending_action where status = 'UNKNOWN' or status = 'REVIEW_REQUIRED'"
+            + " order by updated_at asc",
+        MAPPER);
+  }
+
+  /** Flip an UNKNOWN action to EXECUTED / FAILED / REVIEW_REQUIRED, guarded by status. */
+  public int recoverUnknown(UUID id, PendingAction.Status newStatus, String resultJson, Instant now) {
+    return jdbc.update(
+        "update pending_action set status = ?, result = ?::jsonb, executed_at = ?"
+            + " where id = ? and status in ('UNKNOWN', 'CONFIRMED')",
+        newStatus.name(),
+        resultJson,
+        Timestamp.from(now),
+        id);
+  }
+
+  public int incrementRetry(UUID id, Instant now, String lastReason) {
+    return jdbc.update(
+        "update pending_action set retry_count = retry_count + 1, last_unknown_reason = ?, updated_at = ?"
+            + " where id = ? and status = 'UNKNOWN'",
+        lastReason,
+        Timestamp.from(now),
+        id);
+  }
+
   /** Open actions, leaving out the session's transfers, which a new transfer will supersede. */
   public int countOpen(UUID customerId, Instant now, String supersededSession) {
     Integer n =
@@ -190,7 +218,9 @@ public class PendingActionRepository {
         instant(rs, "created_at"),
         instant(rs, "expires_at"),
         instant(rs, "executed_at"),
-        rs.getString("result"));
+        rs.getString("result"),
+        rs.getInt("retry_count"),
+        rs.getString("last_unknown_reason"));
   }
 
   private static Instant instant(ResultSet rs, String column) throws SQLException {

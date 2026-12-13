@@ -70,6 +70,18 @@ public class InternalActionController {
         service.confirm(caller, id, body == null ? null : body.payeeNote());
     return switch (result.outcome()) {
       case EXECUTED, FAILED -> ResponseEntity.ok(ActionView.from(result.action()));
+      case UNKNOWN ->
+          ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
+              .body(new Problem(
+                  "EXECUTION_RESULT_UNKNOWN",
+                  "Bank request may have been applied; automated recovery is in progress",
+                  result.action().status()));
+      case REVIEW_REQUIRED ->
+          ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
+              .body(new Problem(
+                  "REVIEW_REQUIRED",
+                  "Automated recovery exhausted its retry budget; human reconciliation needed",
+                  result.action().status()));
       case NOT_FOUND ->
           ResponseEntity.status(HttpStatus.NOT_FOUND)
               .body(new Problem("NOT_FOUND", "Action not found", null));

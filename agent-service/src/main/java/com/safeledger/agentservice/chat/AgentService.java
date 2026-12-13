@@ -12,9 +12,12 @@ import io.micrometer.observation.Observation;
 import io.micrometer.observation.ObservationRegistry;
 import io.modelcontextprotocol.client.McpSyncClient;
 import jakarta.annotation.PreDestroy;
+import java.security.MessageDigest;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ExecutionException;
@@ -258,25 +261,63 @@ public class AgentService {
     Prompt prompt = new Prompt(messages, options);
 
     long t0 = System.currentTimeMillis();
-    ChatResponse response = chatModel.call(prompt);
+    ChatResponse response;
+    String initialEndReason = null;
+    try {
+      response = chatModel.call(prompt);
+    } catch (Exception e) {
+      response = null;
+      initialEndReason = classifyModelFailure(e);
+      log.warn("Initial LLM call failed: reason={} err={}", initialEndReason, e.getMessage());
+    }
     long t1 = System.currentTimeMillis();
-    TokenUsage usage = TokenUsage.NONE.plus(response);
+    TokenUsage usage = TokenUsage.NONE.plus(response != null ? response : null);
     int rounds = 1;
     int toolCalls = 0;
     List<String> toolNames = new ArrayList<>();
-    logTrace(traceId, "llm_response", rounds, summarizeLLM(response, t1 - t0));
-    while (response.hasToolCalls() && rounds < config.maxModelRoundsPerTurn()) {
-      List<String> thisRoundToolNames = answer(response).getToolCalls().stream()
+    Map<String, Integer> fingerprintCount = new HashMap<>();
+    boolean loopDetected = false;
+    if (response != null) {
+      logTrace(traceId, "llm_response", rounds, summarizeLLM(response, t1 - t0));
+    }
+    int maxDup = 2; // same fingerprint appearing >= 2 times ends the turn
+    while (response != null
+        && response.hasToolCalls()
+        && rounds < config.maxModelRoundsPerTurn()
+        && !loopDetected) {
+      // R3 duplicate detection: tool fingerprint = sha256(toolName + canonical(arguments))
+      var calls = answer(response).getToolCalls();
+      boolean thisRoundDupe = false;
+      for (var call : calls) {
+        String fp = fingerprint(call.name(), canonicalArguments(call.arguments()));
+        int n = fingerprintCount.merge(fp, 1, Integer::sum);
+        if (n >= maxDup) {
+          log.warn("Duplicate tool loop detected: tool={} calls={} fingerprint={}",
+              call.name(), n, fp.substring(0, 16));
+          thisRoundDupe = true;
+        }
+      }
+      if (thisRoundDupe) {
+        loopDetected = true;
+        break;
+      }
+
+      List<String> thisRoundToolNames = calls.stream()
           .map(call -> call.name() + "(" + truncate(call.arguments(), 80) + ")").toList();
-      answer(response).getToolCalls().forEach(call -> toolNames.add(call.name()));
-      toolCalls += answer(response).getToolCalls().size();
+      calls.forEach(call -> toolNames.add(call.name()));
+      toolCalls += calls.size();
       t0 = System.currentTimeMillis();
       ToolExecutionResult executed = toolCallingManager.executeToolCalls(prompt, response);
       t1 = System.currentTimeMillis();
       logTrace(traceId, "tool_exec", rounds, "tools=[" + String.join(", ", thisRoundToolNames) + "] latencyMs=" + (t1 - t0));
       prompt = new Prompt(withoutNarration(executed.conversationHistory()), options);
       t0 = System.currentTimeMillis();
-      response = chatModel.call(prompt);
+      try {
+        response = chatModel.call(prompt);
+      } catch (Exception e) {
+        log.warn("LLM call {} failed: reason={}", rounds + 1, e.getMessage());
+        break; // model failure in-loop; we'll classify below
+      }
       t1 = System.currentTimeMillis();
       usage = usage.plus(response);
       rounds++;
@@ -284,7 +325,14 @@ public class AgentService {
     }
 
     String endReason;
-    if (response.hasToolCalls()) {
+    if (initialEndReason != null) {
+      endReason = initialEndReason;
+      response = null;
+    } else if (loopDetected) {
+      endReason = "duplicate_tool_loop_detected";
+    } else if (response == null) {
+      endReason = "model_failure_in_loop";
+    } else if (response.hasToolCalls()) {
       endReason = "max_rounds_exceeded";
     } else if (rounds >= config.maxModelRoundsPerTurn()) {
       endReason = "max_rounds_hit";
@@ -294,9 +342,11 @@ public class AgentService {
     logTrace(traceId, "turn_end", rounds, "endReason=" + endReason + " totalToolCalls=" + toolCalls + " toolNamesDistinct=" + toolNames.stream().distinct().toList());
 
     String reply =
-        response.hasToolCalls() || answer(response) == null
+        response == null
             ? UNFINISHED_REPLY
-            : answer(response).getText();
+            : response.hasToolCalls() || answer(response) == null
+                ? UNFINISHED_REPLY
+                : answer(response).getText();
     if (reply == null || reply.isBlank()) {
       reply = UNFINISHED_REPLY;
     }
@@ -468,6 +518,50 @@ public class AgentService {
     if (s == null) return "null";
     String clean = s.replace('\n', ' ').replace('\r', ' ');
     return clean.length() <= max ? clean : clean.substring(0, max) + "...";
+  }
+
+  /** R4: Classify an exception from the model call into a structured end reason. */
+  static String classifyModelFailure(Exception e) {
+    // HTTP-level: Spring AI wraps upstream HTTP errors under RuntimeException / RestClientException
+    String name = e.getClass().getSimpleName();
+    String msg = e.getMessage() == null ? "" : e.getMessage();
+    Throwable cause = e;
+    while (cause.getCause() != null) cause = cause.getCause();
+    String rootName = cause.getClass().getSimpleName();
+    // 429 rate limit — let the caller retry with backoff later
+    if (msg.contains("429") || msg.contains("Too Many Requests") || rootName.contains("429")) {
+      return "model_rate_limited_429";
+    }
+    // 5xx server error — upstream model provider outage
+    if (msg.contains("500") || msg.contains("502") || msg.contains("503") || msg.contains("504")) {
+      return "model_server_error_5xx";
+    }
+    // Local timeout / network
+    if (rootName.contains("Timeout") || rootName.contains("Connect") || rootName.contains("Socket")) {
+      return "model_network_timeout";
+    }
+    return "model_unknown_error";
+  }
+
+  /** R3: Canonical argument string for duplicate detection — whitespace-normalized raw JSON.
+   *  We deliberately avoid JSON parsing here because this hot path must stay allocation-light. */
+  static String canonicalArguments(String argsJson) {
+    if (argsJson == null || argsJson.isBlank()) return "";
+    // Collapse whitespace but preserve key-value structure (enough to detect same-args repeat).
+    return argsJson.replaceAll("\\s+", " ").trim();
+  }
+
+  /** R3: SHA-256(toolName + "|" + canonicalArgs) fingerprint for tool call dedupe. */
+  static String fingerprint(String toolName, String canonicalArgs) {
+    try {
+      MessageDigest md = MessageDigest.getInstance("SHA-256");
+      byte[] hash = md.digest((toolName + "|" + canonicalArgs).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+      StringBuilder sb = new StringBuilder();
+      for (byte b : hash) sb.append(String.format("%02x", b));
+      return sb.toString();
+    } catch (Exception e) {
+      return toolName + "|" + Integer.toHexString((toolName + canonicalArgs).hashCode());
+    }
   }
 
   @PreDestroy

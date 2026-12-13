@@ -12,6 +12,9 @@ import io.micrometer.observation.Observation;
 import io.micrometer.observation.ObservationRegistry;
 import io.modelcontextprotocol.common.McpTransportContext;
 import io.modelcontextprotocol.spec.McpSchema.CallToolResult;
+import java.net.ConnectException;
+import java.net.SocketTimeoutException;
+import java.net.UnknownHostException;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -102,6 +105,11 @@ public class ToolRunner {
     }
   }
 
+  /** Read tools retry transient network failures; write tools never do (they have side effects). */
+  private static final int MAX_READ_RETRIES = 2;
+  private static final long RETRY_BASE_MS = 200L;
+  private static final double RETRY_JITTER = 0.20;
+
   private CallToolResult execute(
       String tool,
       CallerIdentity caller,
@@ -110,19 +118,42 @@ public class ToolRunner {
       Function<CallerIdentity, Object> body,
       Observation observation) {
     long started = System.nanoTime();
+    int attempt = 0;
+    RuntimeException last = null;
     try {
       limits.checkRate(caller, Instant.now());
       if (write) {
         limits.checkWriteRequests(caller);
       }
-      Object result = body.apply(caller);
-      audit.toolCall(caller, tool, arguments, "OK", null, elapsedMs(started));
-      // Auto-snapshot entity-list read tools for BusinessState referential binding.
-      // The result may be a Java record; Json round-trips it to Map for uniform extraction.
-      Object snapshotPayload = result instanceof Map ? result
-          : Json.read(Json.write(result), Map.class);
-      maybeSnapshot(caller, tool, snapshotPayload);
-      return CallToolResult.builder().addTextContent(Json.write(result)).build();
+      // Read-only tools: bounded retry on transient failures. Writes: no retry, ever.
+      for (; attempt <= MAX_READ_RETRIES; attempt++) {
+        try {
+          Object result = body.apply(caller);
+          if (attempt > 0) {
+            log.info("Tool succeeded on retry: tool={} attempt={}", tool, attempt + 1);
+          }
+          audit.toolCall(caller, tool, arguments, "OK", null, elapsedMs(started));
+          // Auto-snapshot entity-list read tools for BusinessState referential binding.
+          Object snapshotPayload = result instanceof Map ? result
+              : Json.read(Json.write(result), Map.class);
+          maybeSnapshot(caller, tool, snapshotPayload);
+          return CallToolResult.builder().addTextContent(Json.write(result)).build();
+        } catch (RuntimeException e) {
+          last = e;
+          // Read-only: decide whether this error is worth retrying.
+          if (!write && isRetryable(e) && attempt < MAX_READ_RETRIES) {
+            long sleep = retryBackoff(attempt);
+            log.warn("Read tool transient failure, retrying: tool={} attempt={} sleepMs={} reason={}",
+                tool, attempt + 1, sleep, rootCauseName(e));
+            try { Thread.sleep(sleep); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); }
+            continue;
+          }
+          // Not retryable (or write tool): fall through to handler below.
+          break;
+        }
+      }
+      // Exhausted retries or non-retryable: handle the final exception.
+      throw last;
     } catch (ToolError e) {
       observation.lowCardinalityKeyValue("outcome", e.code());
       audit.toolCall(caller, tool, arguments, e.code(), e.getMessage(), elapsedMs(started));
@@ -133,13 +164,42 @@ public class ToolRunner {
       audit.toolCall(caller, tool, arguments, mapped.code(), e.getMessage(), elapsedMs(started));
       return error(mapped.code(), mapped.getMessage());
     } catch (RuntimeException e) {
-      log.error("Tool failed: tool={}", tool, e);
+      log.error("Tool failed{}: tool={}", attempt > 0 ? " after " + attempt + " retries" : "", tool, e);
       observation.lowCardinalityKeyValue("outcome", "INTERNAL_ERROR");
       observation.error(e);
       audit.toolCall(caller, tool, arguments, "INTERNAL_ERROR", null, elapsedMs(started));
       return error(
           "INTERNAL_ERROR", "The bank service could not complete this request. Try again later.");
     }
+  }
+
+  /** Only thrown for the retryable class of transient failures we choose to tolerate. */
+  static boolean isRetryable(RuntimeException e) {
+    Throwable cause = e;
+    while (cause != null) {
+      if (cause instanceof SocketTimeoutException) return true;
+      if (cause instanceof ConnectException) return true;
+      if (cause instanceof UnknownHostException) return true;
+      if (cause instanceof java.net.NoRouteToHostException) return true;
+      if (cause instanceof BankApiException b) {
+        return b.status() >= 500; // 5xx server errors
+      }
+      cause = cause.getCause();
+    }
+    return false;
+  }
+
+  static long retryBackoff(int attempt) {
+    // attempt 0 → 200ms, attempt 1 → 400ms, capped at 2s, with ±20% jitter.
+    long base = Math.min(RETRY_BASE_MS * (1L << attempt), 2000L);
+    double jitterFactor = 1.0 + (Math.random() * 2 - 1) * RETRY_JITTER;
+    return Math.max(50L, (long) (base * jitterFactor));
+  }
+
+  private static String rootCauseName(RuntimeException e) {
+    Throwable c = e;
+    while (c.getCause() != null) c = c.getCause();
+    return c.getClass().getSimpleName();
   }
 
   private static ToolError fromBank(BankApiException e) {

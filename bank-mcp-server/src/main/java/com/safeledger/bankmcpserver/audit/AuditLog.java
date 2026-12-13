@@ -36,7 +36,15 @@ public class AuditLog {
     ACTION_SUPERSEDED,
     ACTION_REJECTED,
     INJECTION_FLAGGED,
-    REFERENT_MISMATCH
+    REFERENT_MISMATCH,
+    /** H12: Bank call threw RuntimeException; result is unknown, stored for recovery. */
+    UNKNOWN_EXECUTION_RESULT,
+    /** H12: Recovery verified the bank executed it, flipped to EXECUTED. */
+    UNKNOWN_RECOVERED,
+    /** H12: Recovery found NO bank record under the idempotency key, flipped to FAILED safely. */
+    UNKNOWN_FAILED_NO_BANK_RECORD,
+    /** H12: Recovery budget exhausted; human must reconcile. */
+    UNKNOWN_TO_REVIEW
   }
 
   private final JdbcTemplate jdbc;
@@ -66,6 +74,28 @@ public class AuditLog {
   public void actionExpired(UUID actionId) {
     insert(EventType.ACTION_EXPIRED, null, null, actionId, null, "EXPIRED", null, null);
     countAction(EventType.ACTION_EXPIRED, null);
+  }
+
+  public void actionUnknown(CallerIdentity caller, String tool, UUID actionId, String reason) {
+    insert(EventType.UNKNOWN_EXECUTION_RESULT, caller, tool, actionId, null, "UNKNOWN", reason, null);
+    countAction(EventType.UNKNOWN_EXECUTION_RESULT, tool);
+  }
+
+  public void actionRecoveredFromUnknown(UUID actionId, String idempotencyKey) {
+    insert(EventType.UNKNOWN_RECOVERED, null, null, actionId, null, "EXECUTED_FROM_UNKNOWN",
+        "recovered via idempotencyKey=" + maskKey(idempotencyKey), null);
+    countAction(EventType.UNKNOWN_RECOVERED, null);
+  }
+
+  public void actionFailedNoBankRecord(UUID actionId, String idempotencyKey) {
+    insert(EventType.UNKNOWN_FAILED_NO_BANK_RECORD, null, null, actionId, null, "FAILED_FROM_UNKNOWN",
+        "no bank record under idempotencyKey=" + maskKey(idempotencyKey), null);
+    countAction(EventType.UNKNOWN_FAILED_NO_BANK_RECORD, null);
+  }
+
+  private static String maskKey(String key) {
+    if (key == null || key.length() <= 8) return key;
+    return key.substring(0, 4) + "..." + key.substring(key.length() - 4);
   }
 
   private void countAction(EventType type, String tool) {

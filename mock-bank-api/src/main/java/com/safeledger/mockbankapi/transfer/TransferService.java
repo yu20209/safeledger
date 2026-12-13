@@ -11,6 +11,7 @@ import com.safeledger.mockbankapi.transaction.BankTransactionRepository;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.time.Instant;
+import java.util.Optional;
 import java.util.UUID;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -52,6 +53,10 @@ public class TransferService {
     this.transfers = transfers;
     this.transactions = transactions;
     this.tx = new TransactionTemplate(transactionManager);
+  }
+
+  public Optional<Transfer> findByIdempotencyKey(UUID customerId, String idempotencyKey) {
+    return transfers.findByCustomerIdAndIdempotencyKey(customerId, idempotencyKey);
   }
 
   public Result create(UUID customerId, String idempotencyKey, Request request) {

@@ -18,7 +18,9 @@ public record PendingAction(
     Instant createdAt,
     Instant expiresAt,
     Instant executedAt,
-    String result) {
+    String result,
+    int retryCount,
+    String lastUnknownReason) {
 
   public enum Status {
     PENDING,
@@ -27,7 +29,13 @@ public record PendingAction(
     FAILED,
     EXPIRED,
     CANCELLED,
-    SUPERSEDED
+    SUPERSEDED,
+    /** Bank call threw RuntimeException (network interrupt, socket reset, parse failure).
+     *  The bank may have applied the action; we do not know. Recovery must use the stored
+     *  idempotency key to query the bank's authoritative ledger before deciding EXECUTED / FAILED. */
+    UNKNOWN,
+    /** Automated recovery exhausted its retry budget. A human must reconcile manually. */
+    REVIEW_REQUIRED
   }
 
   public String argument(String name) {
