@@ -76,10 +76,11 @@ public class PendingActionRepository {
    */
   public boolean markConfirmed(UUID id, UUID customerId, Instant now, String payeeNote) {
     return jdbc.update(
-            "update pending_action set status = 'CONFIRMED', confirmed_at = ?,"
+            "update pending_action set status = 'CONFIRMED', confirmed_at = ?, updated_at = ?,"
                 + " arguments = (arguments - 'note')"
                 + " || jsonb_strip_nulls(jsonb_build_object('note', ?::text))"
                 + " where id = ? and customer_id = ? and status = 'PENDING' and expires_at > ?",
+            Timestamp.from(now),
             Timestamp.from(now),
             payeeNote,
             id,
@@ -99,10 +100,11 @@ public class PendingActionRepository {
 
   public void markFinished(UUID id, PendingAction.Status status, String resultJson, Instant now) {
     jdbc.update(
-        "update pending_action set status = ?, result = ?::jsonb, executed_at = ?"
-            + " where id = ? and status = 'CONFIRMED'",
+        "update pending_action set status = ?, result = ?::jsonb, executed_at = ?, updated_at = ?"
+            + " where id = ? and status in ('CONFIRMED', 'UNKNOWN')",
         status.name(),
         resultJson,
+        Timestamp.from(now),
         Timestamp.from(now),
         id);
   }

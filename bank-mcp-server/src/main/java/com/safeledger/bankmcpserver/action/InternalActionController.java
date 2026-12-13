@@ -134,4 +134,25 @@ public class InternalActionController {
   public List<ActionView> list(@RequestAttribute(IdentityFilter.ATTRIBUTE) CallerIdentity caller) {
     return service.listForSession(caller).stream().map(ActionView::from).toList();
   }
+
+  /**
+   * Manually trigger one sweep of UNKNOWN action recovery. Used for testing and for operators
+   * who want to force-reconcile before the next scheduled run. Protected by HMAC identity
+   * (must be a valid customer) — we only let the job run, not see details of other customers.
+   */
+  @PostMapping("/internal/actions/recover")
+  public Map<String, Object> recover(
+      @RequestAttribute(IdentityFilter.ATTRIBUTE) CallerIdentity caller,
+      @RequestBody(required = false) Map<String, Object> body) {
+    int limit = 20;
+    int maxRetries = 5;
+    if (body != null) {
+      Object l = body.get("limit");
+      Object r = body.get("maxRetries");
+      if (l instanceof Number n) limit = n.intValue();
+      if (r instanceof Number n) maxRetries = n.intValue();
+    }
+    int recovered = service.recoverUnknownActions(limit, maxRetries);
+    return Map.of("recovered", recovered, "limit", limit, "maxRetries", maxRetries);
+  }
 }

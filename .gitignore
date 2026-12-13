@@ -4,6 +4,11 @@ target/
 *.jar
 !.mvn/wrapper/maven-wrapper.jar
 
+# Local secrets — NEVER commit
+.env.local
+*.local
+secrets.*
+
 # IDE
 .idea/
 *.iml
