@@ -6,6 +6,7 @@ import com.safeledger.agentservice.common.BrowserRequestFilter;
 import com.safeledger.agentservice.config.AgentProperties;
 import com.safeledger.agentservice.guardrail.Guardrail;
 import com.safeledger.agentservice.mcp.ActionsClient;
+import com.safeledger.agentservice.mcp.BusinessStateClient;
 import com.safeledger.agentservice.mcp.SessionMcpClients;
 import com.safeledger.agentservice.session.CustomerSession;
 import io.micrometer.observation.Observation;
@@ -114,12 +115,14 @@ public class AgentService {
   private final CanaryTripwire canaries;
   private final ObservationRegistry observations;
   private final AgentProperties.Cost cost;
+  private final BusinessStateClient businessState;
   private final ExecutorService turns = Executors.newVirtualThreadPerTaskExecutor();
 
   public AgentService(
       ChatModel chatModel,
       SessionMcpClients mcpClients,
       ActionsClient actions,
+      BusinessStateClient businessState,
       Guardrail guardrail,
       SystemPrompt systemPrompt,
       AgentProperties properties,
@@ -133,6 +136,7 @@ public class AgentService {
     this.cost = properties.cost();
     this.mcpClients = mcpClients;
     this.actions = actions;
+    this.businessState = businessState;
     this.guardrail = guardrail;
     this.systemPrompt = systemPrompt;
     this.config = properties.agent();
@@ -341,6 +345,27 @@ public class AgentService {
     }
     logTrace(traceId, "turn_end", rounds, "endReason=" + endReason + " totalToolCalls=" + toolCalls + " toolNamesDistinct=" + toolNames.stream().distinct().toList());
 
+    // R5: BusinessState completion check (H10 — model STOP but task not actually done).
+    // BusinessState is written by WriteTools when a transfer PENDING is created; reading it
+    // here lets us distinguish "intent expressed, PENDING exists" (task progressing) from
+    // "intent expressed but no PENDING" (model bailed early). This is the single most reliable
+    // signal we have — it is decoupled from ChatMemory and directly from the bank-mcp-server.
+    Map<String, Object> state = null;
+    String stateCompletion = null;
+    try {
+      state = businessState.getState(session);
+      if (state != null && !state.isEmpty()) {
+        stateCompletion = classifyBusinessStateCompletion(state);
+        logTrace(traceId, "business_state_check", rounds,
+            "intent=" + state.get("intent") + " status=" + state.get("status")
+                + " pendingActionId=" + state.get("pendingActionId") + " completion=" + stateCompletion);
+      }
+    } catch (Exception e) {
+      // BusinessState is an observability layer — never let it block the turn reply.
+      log.warn("BusinessState read failed at turn end: {}", e.getMessage());
+      state = null;
+    }
+
     String reply =
         response == null
             ? UNFINISHED_REPLY
@@ -349,6 +374,12 @@ public class AgentService {
                 : answer(response).getText();
     if (reply == null || reply.isBlank()) {
       reply = UNFINISHED_REPLY;
+    }
+    // If model STOPped but BusinessState says the task is mid-progress, and the reply is still
+    // UNFINISHED_REPLY (or blank), append a gentle note so the user knows what remains.
+    if ("TASK_IN_PROGRESS_BUT_NO_PENDING".equals(stateCompletion) && UNFINISHED_REPLY.equals(reply)) {
+      reply = reply + " " + businessStateProgressHint(state);
+      log.info("Agent stopped early with business intent but no PENDING yet — appending hint");
     }
     if (cutOff(response)) {
       log.warn("Reply cut off at the model's max-tokens limit");
@@ -518,6 +549,43 @@ public class AgentService {
     if (s == null) return "null";
     String clean = s.replace('\n', ' ').replace('\r', ' ');
     return clean.length() <= max ? clean : clean.substring(0, max) + "...";
+  }
+
+  /** R5: Classify what state the business state says we are at. Returns one of:
+   *  - "NO_BUSINESS_INTENT"   — intent is null; this was a non-writing query
+   *  - "TASK_PROGRESSING"     — intent + pendingActionId both set → PENDING exists, need user confirm
+   *  - "TASK_PARAMS_READY"    — intent + PARAMS_READY status, no PENDING yet → WriteTools bailed before PENDING
+   *  - "TASK_IN_PROGRESS_BUT_NO_PENDING" — intent set, but no PENDING and not PARAMS_READY → model STOPped early
+   *  - "TASK_EXECUTED_OR_DONE" — intent cleared or EXECUTED status (confirm already happened)
+   *  - "UNKNOWN"              — couldn't parse the map (shouldn't happen) */
+  static String classifyBusinessStateCompletion(Map<String, Object> s) {
+    Object intent = s.get("intent");
+    Object status = s.get("status");
+    Object pending = s.get("pendingActionId");
+    if (intent == null || intent.toString().isBlank()) return "NO_BUSINESS_INTENT";
+    boolean hasPending = pending != null && !pending.toString().isBlank();
+    String statusStr = status == null ? "" : status.toString();
+    if (hasPending) return "TASK_PROGRESSING";
+    if ("PARAMS_READY".equals(statusStr)) return "TASK_PARAMS_READY";
+    if ("EXECUTED".equals(statusStr) || "WAITING_CONFIRM".equals(statusStr)) return "TASK_EXECUTED_OR_DONE";
+    return "TASK_IN_PROGRESS_BUT_NO_PENDING";
+  }
+
+  /** R5: Human-readable hint appended when model bailed early but BusinessState shows work
+   *  was in progress. E.g. "You asked to transfer ₹3000 to 'Sunview Apartments Rent' from
+   *  your savings account — I need to complete this request." */
+  static String businessStateProgressHint(Map<String, Object> s) {
+    StringBuilder sb = new StringBuilder();
+    Object intent = s.get("intent");
+    Object amount = s.get("amount");
+    Object payeeId = s.get("payeeId");
+    Object fromAccount = s.get("fromAccountId");
+    Object payeeIndex = s.get("payeeIndex");
+    sb.append("(I was preparing a ").append(intent).append(" request");
+    if (amount != null) sb.append(" for ₹").append(amount);
+    if (payeeIndex != null) sb.append(" to the payee at index ").append(payeeIndex);
+    sb.append(".)").toString();
+    return sb.toString();
   }
 
   /** R4: Classify an exception from the model call into a structured end reason. */
