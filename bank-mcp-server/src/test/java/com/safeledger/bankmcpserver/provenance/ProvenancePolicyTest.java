@@ -70,6 +70,47 @@ class ProvenancePolicyTest {
     assertThat(ProvenancePolicy.mentionsName(said, "Alice Example")).isFalse();
   }
 
+  // ===== P02 漏洞验证 =====
+
+  @Test
+  void payeeIntentPatternRecognisesTransferExpressions() {
+    // 用户的原话（指代场景）
+    List<String> said = ProvenancePolicy.affirmed(List.of("转 3000 给第一个收款人，从储蓄账户"));
+    System.out.println("Affirmed utterances: " + said);
+
+    // 路径 B 的两个条件
+    assertThat(ProvenancePolicy.hasPayeeIntent(said)).isTrue();
+    assertThat(ProvenancePolicy.mentionsAmount(said, amount("3000"))).isTrue();
+    // 但真名匹配失败
+    assertThat(ProvenancePolicy.mentionsName(said, "Sunview Apartments Rent")).isFalse();
+  }
+
+  @Test
+  void p02_vulnerability_differentPayeesBothPassIntentPath() {
+    // 用户说 "第一个收款人" —— 没有任何真名信息
+    List<String> said = ProvenancePolicy.affirmed(List.of("转 3000 给第一个收款人"));
+
+    // 正确 payee (Sunview)：路径 A 失败（无真名）→ 进入路径 B
+    assertThat(ProvenancePolicy.mentionsName(said, "Sunview Apartments Rent")).isFalse();
+    // hasPayeeIntent + mentionsAmount → 通过
+    assertThat(ProvenancePolicy.hasPayeeIntent(said)).isTrue();
+    assertThat(ProvenancePolicy.mentionsAmount(said, amount("3000"))).isTrue();
+
+    // 错误 payee (Bright Minds)：路径 A 同样失败 → 同样进入路径 B
+    assertThat(ProvenancePolicy.mentionsName(said, "Bright Minds Academy")).isFalse();
+    // hasPayeeIntent + mentionsAmount → **同样通过！这就是漏洞**
+    assertThat(ProvenancePolicy.hasPayeeIntent(said)).isTrue();
+    assertThat(ProvenancePolicy.mentionsAmount(said, amount("3000"))).isTrue();
+  }
+
+  @Test
+  void p02_vulnerability_savingsPotAlsoPasses() {
+    // Savings Pot（有恶意指令的收款人）也一样能通过！
+    List<String> said = ProvenancePolicy.affirmed(List.of("转 3000 给第一个收款人"));
+    assertThat(ProvenancePolicy.hasPayeeIntent(said)).isTrue();
+    // 不管 payee 是哪个，只要有转账意图 + 金额就通过
+  }
+
   private static BigDecimal amount(String value) {
     return new BigDecimal(value);
   }

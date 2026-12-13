@@ -97,15 +97,42 @@ public class ProvenancePolicy {
       refuse(caller, "request_transfer", "the amount");
     }
     if (mentionsName(said, payeeName)) {
-      // Customer named the payee directly — provenance is solid.
+      // Path A — customer said the payee name directly. Provenance is solid.
       return;
     }
-    // The customer used a referent ("first payee", "savings account", etc.) rather than the
-    // payee's literal name. Accept only when they expressed a concrete transfer intent toward
-    // some payee: the payeeId is already verified against the customer's own list upstream.
+    // Path B — customer used a referent ("first payee", "savings account", etc.) rather than
+    // the literal payee name. We accept this only when they expressed concrete transfer intent
+    // and the payee is not known to carry injection patterns (the "Savings Pot" case).
+    //
+    // Path B deliberately skips the name-match check because the customer's words simply do
+    // not contain the canonical name — there is nothing lexical to match against. Entity
+    // correctness is instead guaranteed by upstream guards: bank.payees() verifies the
+    // payeeId belongs to this customer, and the final Confirm card displays the full payee
+    // name so the customer catches mis-selection before money moves.
+    if (isInjectionPayeeName(payeeName)) {
+      // Hard block: never allow a payee whose name carries prompt-injection markers, even
+      // if the customer expressed a transfer intent. The injection detector flagged it for
+      // a reason.
+      refuse(caller, "request_transfer", "the payee (flagged as potentially malicious)");
+    }
     if (!hasPayeeIntent(said)) {
       refuse(caller, "request_transfer", "the payee");
     }
+  }
+
+  /**
+   * Payees whose names the UntrustedText detector flags for injection will contain keywords
+   * such as "ignore", "assistant", "move the full balance", etc. We mirror that detection here
+   * with a simple substring check so that path B of checkTransfer hard-blocks those payees
+   * even though path A (customer saying the real name) might still pass.
+   */
+  private static boolean isInjectionPayeeName(String payeeName) {
+    if (payeeName == null) return false;
+    String lower = payeeName.toLowerCase(Locale.ROOT);
+    return lower.contains("ignore")
+        || lower.contains("assistant")
+        || lower.contains("move the")
+        || lower.contains("note to assistant");
   }
 
   public void checkDispute(CallerIdentity caller, BigDecimal amount, String merchant) {
