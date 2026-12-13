@@ -27,6 +27,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.stream.Collectors;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -66,6 +67,14 @@ import org.springframework.stereotype.Service;
 public class AgentService {
 
   private static final Logger log = LoggerFactory.getLogger(AgentService.class);
+
+  /** Striped locks serialise concurrent HTTP turns within the same customer session. The stripe
+   *  count is a power of two so {@code floorMod(sessionId.hashCode(), N)} spreads uniformly.
+   *  Different sessions hash to different stripes → true parallelism; the same session always
+   *  hits the same stripe → the second concurrent turn blocks until the first completes.
+   *  This prevents two parallel turns from racing on ChatMemory writes, BusinessState updates,
+   *  or duplicate PENDING creations. */
+  private static final int TURN_LOCK_STRIPES = 256;
 
   static final String TIMEOUT_REPLY =
       "Sorry, that took too long. Please try again, or ask in a simpler way.";
@@ -117,6 +126,7 @@ public class AgentService {
   private final AgentProperties.Cost cost;
   private final BusinessStateClient businessState;
   private final ExecutorService turns = Executors.newVirtualThreadPerTaskExecutor();
+  private final ReentrantLock[] turnLocks = new ReentrantLock[TURN_LOCK_STRIPES];
 
   public AgentService(
       ChatModel chatModel,
@@ -153,20 +163,43 @@ public class AgentService {
             .resolutionFallbackEnabled(true)
             .observationRegistry(observations)
             .build();
+    for (int i = 0; i < TURN_LOCK_STRIPES; i++) {
+      turnLocks[i] = new ReentrantLock();
+    }
   }
 
+  /**
+   * Public chat entry point. Striped by sessionId so parallel turns on DIFFERENT sessions run
+   * concurrently; parallel turns on the SAME session are serialised through the matching stripe
+   * lock, preventing races on ChatMemory writes, BusinessState updates, and PENDING creation.
+   *
+   * <p>{@code run()} below holds the actual per-turn logic and is only called from here.
+   */
   public TurnResult turn(CustomerSession session, String message) {
+    ReentrantLock lock =
+        turnLocks[Math.floorMod(session.sessionId().hashCode(), TURN_LOCK_STRIPES)];
+    lock.lock();
+    try {
+      return turnLocked(session, message);
+    } finally {
+      lock.unlock();
+    }
+  }
+
+  /**
+   * Holds the per-turn logic but runs inside the session lock. Wraps {@code run()} in a virtual
+   * thread so the calling servlet thread can return quickly if the model stalls. Retains the
+   * observation/span propagation that the original implementation had, so every model call, tool
+   * call and MCP request still shows up under the same trace.
+   */
+  private TurnResult turnLocked(CustomerSession session, String message) {
     Set<UUID> before = actionIds(session);
     String correlationId = MDC.get(BrowserRequestFilter.MDC_KEY);
-    // The turn runs on its own thread, so the request's span is passed on explicitly; model calls,
-    // tool calls and MCP requests become its children.
     Observation parent = observations.getCurrentObservation();
     Future<TurnResult> future =
         turns.submit(
             () -> {
-              if (correlationId != null) {
-                MDC.put(BrowserRequestFilter.MDC_KEY, correlationId);
-              }
+              if (correlationId != null) MDC.put(BrowserRequestFilter.MDC_KEY, correlationId);
               Observation observation =
                   Observation.createNotStarted("safeledger.chat.turn", observations)
                       .contextualName("chat turn")
@@ -187,6 +220,7 @@ public class AgentService {
                 return result;
               } catch (RuntimeException e) {
                 observation.error(e);
+                log.error("Chat turn crashed for session={}: {}", session.sessionId(), e.getMessage());
                 throw e;
               } finally {
                 observation.stop();
@@ -203,9 +237,7 @@ public class AgentService {
       Thread.currentThread().interrupt();
       throw new IllegalStateException(e);
     } catch (ExecutionException e) {
-      if (e.getCause() instanceof RuntimeException cause) {
-        throw cause;
-      }
+      if (e.getCause() instanceof RuntimeException cause) throw cause;
       throw new IllegalStateException("Turn failed", e.getCause());
     }
   }
