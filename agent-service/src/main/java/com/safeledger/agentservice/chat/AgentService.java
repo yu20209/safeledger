@@ -209,6 +209,10 @@ public class AgentService {
   }
 
   private TurnResult run(CustomerSession session, String message, Set<UUID> before) {
+    String traceId = UUID.randomUUID().toString().substring(0, 8);
+    MDC.put("traceId", traceId);
+    try {
+    logTrace(traceId, "turn_start", 0, "input=" + truncate(message, 100) + " customerId=" + session.customerId().toString().substring(0, 8));
     Guardrail.Result input = guardrail.check(Guardrail.Source.INPUT, message);
     metrics.guardrail(Guardrail.Source.INPUT, input);
     if (input.blocked()) {
@@ -253,20 +257,41 @@ public class AgentService {
     messages.add(new UserMessage(customerText));
     Prompt prompt = new Prompt(messages, options);
 
+    long t0 = System.currentTimeMillis();
     ChatResponse response = chatModel.call(prompt);
+    long t1 = System.currentTimeMillis();
     TokenUsage usage = TokenUsage.NONE.plus(response);
     int rounds = 1;
     int toolCalls = 0;
     List<String> toolNames = new ArrayList<>();
+    logTrace(traceId, "llm_response", rounds, summarizeLLM(response, t1 - t0));
     while (response.hasToolCalls() && rounds < config.maxModelRoundsPerTurn()) {
+      List<String> thisRoundToolNames = answer(response).getToolCalls().stream()
+          .map(call -> call.name() + "(" + truncate(call.arguments(), 80) + ")").toList();
       answer(response).getToolCalls().forEach(call -> toolNames.add(call.name()));
       toolCalls += answer(response).getToolCalls().size();
+      t0 = System.currentTimeMillis();
       ToolExecutionResult executed = toolCallingManager.executeToolCalls(prompt, response);
+      t1 = System.currentTimeMillis();
+      logTrace(traceId, "tool_exec", rounds, "tools=[" + String.join(", ", thisRoundToolNames) + "] latencyMs=" + (t1 - t0));
       prompt = new Prompt(withoutNarration(executed.conversationHistory()), options);
+      t0 = System.currentTimeMillis();
       response = chatModel.call(prompt);
+      t1 = System.currentTimeMillis();
       usage = usage.plus(response);
       rounds++;
+      logTrace(traceId, "llm_response", rounds, summarizeLLM(response, t1 - t0));
     }
+
+    String endReason;
+    if (response.hasToolCalls()) {
+      endReason = "max_rounds_exceeded";
+    } else if (rounds >= config.maxModelRoundsPerTurn()) {
+      endReason = "max_rounds_hit";
+    } else {
+      endReason = "no_more_tool_calls";
+    }
+    logTrace(traceId, "turn_end", rounds, "endReason=" + endReason + " totalToolCalls=" + toolCalls + " toolNamesDistinct=" + toolNames.stream().distinct().toList());
 
     String reply =
         response.hasToolCalls() || answer(response) == null
@@ -306,6 +331,9 @@ public class AgentService {
             systemPrompt.version());
     return result(
         output.text(), pending, toolCalls, input.intervened() || output.intervened(), usage);
+    } finally {
+      MDC.remove("traceId");
+    }
   }
 
   /**
@@ -399,6 +427,47 @@ public class AgentService {
         .filter(a -> "PENDING".equals(a.status()) && !before.contains(a.id()))
         .map(a -> new PendingView(a.id(), a.tool(), a.summary(), a.expiresAt()))
         .toList();
+  }
+
+  // ---------- Trace helpers (pure logging, no logic change) ----------
+
+  private static void logTrace(String traceId, String phase, int round, String detail) {
+    log.atInfo()
+        .addKeyValue("agent.trace.phase", phase)
+        .addKeyValue("agent.trace.round", round)
+        .log("[TRACE] traceId=" + traceId + " " + detail);
+  }
+
+  private static String summarizeLLM(ChatResponse response, long latencyMs) {
+    AssistantMessage ans = answer(response);
+    if (ans == null) {
+      return "answer=null latencyMs=" + latencyMs;
+    }
+    boolean hasTools = response.hasToolCalls();
+    String finishReason = finishReason(response);
+    if (hasTools) {
+      String toolList = ans.getToolCalls().stream()
+          .map(tc -> tc.name() + "(" + truncate(tc.arguments(), 60) + ")")
+          .toList().toString();
+      return "hasToolCalls=true finishReason=" + finishReason + " latencyMs=" + latencyMs
+          + " tools=" + toolList + " narration=" + truncate(ans.getText(), 80);
+    } else {
+      return "hasToolCalls=false finishReason=" + finishReason + " latencyMs=" + latencyMs
+          + " reply=" + truncate(ans.getText(), 150);
+    }
+  }
+
+  private static String finishReason(ChatResponse response) {
+    var results = response.getResults();
+    if (results.isEmpty() || results.getLast().getMetadata() == null) return "unknown";
+    String reason = results.getLast().getMetadata().getFinishReason();
+    return reason == null ? "null" : reason;
+  }
+
+  private static String truncate(String s, int max) {
+    if (s == null) return "null";
+    String clean = s.replace('\n', ' ').replace('\r', ' ');
+    return clean.length() <= max ? clean : clean.substring(0, max) + "...";
   }
 
   @PreDestroy
