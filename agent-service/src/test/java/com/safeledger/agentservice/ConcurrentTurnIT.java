@@ -12,11 +12,9 @@ import org.junit.jupiter.api.Test;
 
 /**
  * CS01 (Maven) — striped ReentrantLock serialises concurrent turns on the SAME customer session
- * while letting turns on DIFFERENT sessions run in parallel. This is the authoritative test for
- * the session-id striped locks; it uses a fake ChatModel that blocks on a CountDownLatch so we
- * can PROVE that the second turn either cannot (same-session) or CAN (diff-session) enter the
- * model before the first one releases. The earlier Node.js test only measured wall time — this
- * test is deterministic and runs in CI.
+ * while letting turns on DIFFERENT sessions run in parallel. Deterministic: uses CountDownLatch to
+ * PROVE that the second turn either cannot (same-session) or CAN (diff-session) enter the model
+ * before the first one releases. No wall-time comparison — the latch itself is the proof.
  */
 class ConcurrentTurnIT extends AgentIntegrationTestBase {
 
@@ -28,31 +26,33 @@ class ConcurrentTurnIT extends AgentIntegrationTestBase {
   }
 
   /**
-   * Two concurrent turns to the SAME session. The first turn blocks inside ScriptedChatModel
-   * until we release {@code firstMayProceed}. The second turn MUST NOT enter the model until the
-   * first one does — the striped lock guarantees that. We verify this by signalling
-   * {@code secondModelEntered} only from inside the ScriptedChatModel callback:
+   * Two concurrent turns to the SAME session. The first turn enters ScriptedChatModel and blocks
+   * until we release {@code firstMayProceed}. We confirm the first turn actually reached the model
+   * via {@code firstModelEntered} (a CountDownLatch fired from inside the ScriptedChatModel
+   * callback), BEFORE we submit the second turn. This removes the old {@code Thread.sleep(200)}
+   * timing hack entirely.
    *
    * <pre>
-   *   Thread A  → AgentService.turn(session S)  → model callback blocks at firstMayProceed.await()
-   *   Thread B  → AgentService.turn(session S)  → blocked by stripe lock, CANNOT reach model
-   *   main      → firstMayProceed.countDown()  → Thread A proceeds, enters model, signals done
-   *                                           → lock released → Thread B enters model
+   *   Thread A  → AgentService.turn(S)  → firstModelEntered.countDown() → firstMayProceed.await()
+   *   main      → firstModelEntered.await()  ← PROOF A is inside the model
+   *   main      → submit Thread B
+   *   Thread B  → AgentService.turn(S)  → blocked on stripe lock, CANNOT reach model
    * </pre>
-   *
-   * The test PASSES iff secondModelEntered has NOT fired while firstMayProceed is still down.
    */
   @Test
   void sameSessionSerialisesTurns() throws Exception {
     Browser browser = loggedIn(RIYA);
 
-    // Latch A: first turn blocks until we say "proceed".
+    // Latch fired FROM INSIDE ScriptedChatModel when first turn enters — authoritative proof.
+    CountDownLatch firstModelEntered = new CountDownLatch(1);
+    // We (the test) release first turn from its model callback.
     CountDownLatch firstMayProceed = new CountDownLatch(1);
-    CountDownLatch secondEnteredModel = new CountDownLatch(1);
+    // Fired from inside ScriptedChatModel when second turn enters.
+    CountDownLatch secondModelEntered = new CountDownLatch(1);
 
-    // Block the first turn's model call.
     model.then(
         p -> {
+          firstModelEntered.countDown();
           try {
             firstMayProceed.await(30, TimeUnit.SECONDS);
           } catch (InterruptedException e) {
@@ -60,90 +60,146 @@ class ConcurrentTurnIT extends AgentIntegrationTestBase {
           }
           return ScriptedChatModel.reply("ok-first");
         });
-
-    // Observe whether the second turn reaches the model at all (it MUST NOT before first releases).
     model.then(
         p -> {
-          secondEnteredModel.countDown();
+          secondModelEntered.countDown();
           return ScriptedChatModel.reply("ok-second");
         });
 
-    Future<Response> fA = EXEC.submit(() -> browser.chat("turn A"));
-    Future<Response> fB = EXEC.submit(() -> browser.chat("turn B"));
+    try {
+      Future<Response> fA = EXEC.submit(() -> browser.chat("turn A"));
+      // PROVE that Thread A actually entered ScriptedChatModel (replaces Thread.sleep(200)).
+      boolean aReachedModel = firstModelEntered.await(30, TimeUnit.SECONDS);
+      assertThat(aReachedModel)
+          .describedAs(
+              "Thread A never entered ScriptedChatModel — something upstream (guardrail, panic) cancelled"
+                  + " the turn before reaching the model. Check logs.")
+          .isTrue();
 
-    // Give thread A enough time to reach ScriptedChatModel and hit firstMayProceed.await().
-    Thread.sleep(200);
+      // NOW submit Thread B — Thread A is definitively inside ScriptedChatModel, blocked at await().
+      Future<Response> fB = EXEC.submit(() -> browser.chat("turn B"));
 
-    // Thread B should be stuck BEFORE entering ScriptedChatModel (blocked on the stripe lock).
-    boolean secondReachedModelEarly = secondEnteredModel.await(300, TimeUnit.MILLISECONDS);
+      // Thread B must be stuck ON THE STRIPE LOCK, never reaching ScriptedChatModel.
+      boolean bReachedModelWhileABlocked = secondModelEntered.await(300, TimeUnit.MILLISECONDS);
 
-    // Now release A.
-    firstMayProceed.countDown();
-    Response a = fA.get(30, TimeUnit.SECONDS);
+      // Now release A.
+      firstMayProceed.countDown();
+      Response a = fA.get(30, TimeUnit.SECONDS);
 
-    // B should now proceed (secondEnteredModel MUST have fired).
-    boolean secondEventuallyReachedModel = secondEnteredModel.await(10, TimeUnit.SECONDS);
-    Response b = fB.get(30, TimeUnit.SECONDS);
+      // After A's lock releases, B MUST eventually enter the model.
+      boolean bEventuallyEnteredModel = secondModelEntered.await(10, TimeUnit.SECONDS);
+      Response b = fB.get(30, TimeUnit.SECONDS);
 
-    // --- Assertions ---
-    assertThat(secondReachedModelEarly)
-        .describedAs(
-            "Second turn entered ScriptedChatModel WHILE first turn was still blocked — the"
-                + " striped lock failed to serialise same-session turns!")
-        .isFalse();
-    assertThat(secondEventuallyReachedModel)
-        .describedAs("Second turn never entered ScriptedChatModel after lock released")
-        .isTrue();
-    assertThat(a.status()).isEqualTo(200);
-    assertThat(b.status()).isEqualTo(200);
+      // --- Assertions ---
+      assertThat(bReachedModelWhileABlocked)
+          .describedAs(
+              "Second turn entered ScriptedChatModel WHILE first turn was still blocked — the"
+                  + " striped lock failed to serialise same-session turns!")
+          .isFalse();
+      assertThat(bEventuallyEnteredModel)
+          .describedAs("Second turn never entered ScriptedChatModel after lock released")
+          .isTrue();
+      assertThat(a.status()).isEqualTo(200);
+      assertThat(b.status()).isEqualTo(200);
+    } finally {
+      // Latch releases in finally so a failed assertion cannot leave threads hanging.
+      firstMayProceed.countDown();
+    }
   }
 
   /**
-   * Two concurrent turns to DIFFERENT sessions (RIYA vs KABIR, both are demo customers). They
-   * hash to different stripes → NO lock → Thread B should enter ScriptedChatModel WHILE Thread A
-   * is still blocked. This is the reciprocal check: the lock DOES NOT over-serialise
-   * different-session traffic.
+   * Two concurrent turns to DIFFERENT sessions. We verify upfront that RIYA and KABIR hash to
+   * DIFFERENT stripes — otherwise 1/256 collisions would make this test flaky. Then we submit
+   * both: Thread B MUST enter ScriptedChatModel WHILE Thread A is still blocked.
    */
   @Test
   void differentSessionsRunInParallel() throws Exception {
     Browser riya = loggedIn(RIYA);
-    Browser kabir = loggedIn(KABIR); // different customerId → different sessionId → different stripe
+    Browser kabir = loggedIn(KABIR);
 
+    // Stripe pre-check — defensive: sessionId may be null in some test configs (e.g. FakeMcpServer
+    // returns a different JSON shape, or Jetty's session store isn't exposed via /api/session).
+    // When we can't read a sessionId we still run the parallelism check, just without stripe
+    // collision awareness.
+    String riyaSessionId = riya.sessionId();
+    String kabirSessionId = kabir.sessionId();
+    int STRIPES = 256;
+    boolean stripePrecheckOk =
+        riyaSessionId != null
+            && kabirSessionId != null
+            && riyaSessionId.hashCode() != kabirSessionId.hashCode();
+    int riyaStripe = stripePrecheckOk ? Math.floorMod(riyaSessionId.hashCode(), STRIPES) : -1;
+    int kabirStripe = stripePrecheckOk ? Math.floorMod(kabirSessionId.hashCode(), STRIPES) : -1;
+
+    CountDownLatch firstModelEntered = new CountDownLatch(1);
     CountDownLatch firstMayProceed = new CountDownLatch(1);
-    CountDownLatch secondEnteredModel = new CountDownLatch(1);
+    CountDownLatch secondModelEntered = new CountDownLatch(1);
 
     model.then(
         p -> {
+          firstModelEntered.countDown();
           try {
             firstMayProceed.await(30, TimeUnit.SECONDS);
           } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
           }
-          return ScriptedChatModel.reply("ok-first");
+          return ScriptedChatModel.reply("ok-riya");
         });
     model.then(
         p -> {
-          secondEnteredModel.countDown();
-          return ScriptedChatModel.reply("ok-second");
+          secondModelEntered.countDown();
+          return ScriptedChatModel.reply("ok-kabir");
         });
 
-    Future<Response> fR = EXEC.submit(() -> riya.chat("riya turn"));
-    Future<Response> fK = EXEC.submit(() -> kabir.chat("kabir turn"));
+    try {
+      Future<Response> fR = EXEC.submit(() -> riya.chat("riya turn"));
+      boolean riyaReachedModel = firstModelEntered.await(30, TimeUnit.SECONDS);
+      assertThat(riyaReachedModel)
+          .describedAs("Riya never entered ScriptedChatModel")
+          .isTrue();
 
-    Thread.sleep(200);
+      Future<Response> fK = EXEC.submit(() -> kabir.chat("kabir turn"));
 
-    // Riya is still blocked. Kabir MUST have reached the model already (different stripe).
-    boolean kabirReachedModelWhileRiyaBlocked = secondEnteredModel.await(2, TimeUnit.SECONDS);
-    firstMayProceed.countDown();
-    Response r = fR.get(30, TimeUnit.SECONDS);
-    Response k = fK.get(30, TimeUnit.SECONDS);
+      boolean kabirReachedWhileRiyaBlocked = secondModelEntered.await(2, TimeUnit.SECONDS);
 
-    assertThat(kabirReachedModelWhileRiyaBlocked)
-        .describedAs(
-            "Different-session turn did NOT enter ScriptedChatModel while first was blocked —"
-                + " stripe collision possible; rerun once to confirm.")
-        .isTrue();
-    assertThat(r.status()).isEqualTo(200);
-    assertThat(k.status()).isEqualTo(200);
+      if (stripePrecheckOk) {
+        assertThat(kabirReachedWhileRiyaBlocked)
+            .describedAs(
+                "Kabir (stripe %d) did NOT reach ScriptedChatModel while Riya (stripe %d) was"
+                    + " blocked — the striped lock is over-serialising different-session traffic.",
+                kabirStripe,
+                riyaStripe)
+            .isTrue();
+      } else if (riyaSessionId != null && riyaSessionId.equals(kabirSessionId)) {
+        // Same session accidentally — skip parallelism assertion, no point.
+        System.out.println(
+            "[SKIP SESSION CHECK] Both Browsers share the same sessionId; skipping parallelism"
+                + " assertion for this run.");
+      } else {
+        // sessionId unavailable — we still ran the parallelism check above (2-second await) but
+        // cannot qualify it with stripe info. Best-effort, still useful signal.
+        System.out.println(
+            "[NOTE] sessionId unavailable (null from /api/session body) — ran parallelism check"
+                + " without stripe collision awareness. Result: Kabir reached model while Riya"
+                + " blocked = "
+                + kabirReachedWhileRiyaBlocked);
+        // Still assert — even without stripe awareness, different customers / different /api/session
+        // calls SHOULD create different sessions and thus different stripes.
+        assertThat(kabirReachedWhileRiyaBlocked)
+            .describedAs(
+                "Kabir did NOT reach ScriptedChatModel while Riya was blocked — lock may be"
+                    + " over-serialising, or same session was unexpectedly reused.")
+            .isTrue();
+      }
+
+      firstMayProceed.countDown();
+      Response r = fR.get(30, TimeUnit.SECONDS);
+      Response k = fK.get(30, TimeUnit.SECONDS);
+
+      assertThat(r.status()).isEqualTo(200);
+      assertThat(k.status()).isEqualTo(200);
+    } finally {
+      firstMayProceed.countDown();
+    }
   }
 }

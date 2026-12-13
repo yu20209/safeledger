@@ -119,11 +119,39 @@ public abstract class AgentIntegrationTestBase {
 
   /** One browser: its own cookie jar, so its own session. */
   final class Browser {
-    private final HttpClient http =
-        HttpClient.newBuilder().cookieHandler(new CookieManager()).build();
+    private final CookieManager cookies = new CookieManager();
+    private final HttpClient http = HttpClient.newBuilder().cookieHandler(cookies).build();
+    private String sessionId; // cached from /api/session response
+
+    /**
+     * Returns the sessionId that AgentService hashes for the striped {@code turnLocks} array.
+     * Populated lazily from the first {@code login()} response body ({"sessionId":"..."}).
+     * Falls back to the JSESSIONID cookie if the body was unusual — both should identify the same
+     * session. Two Browsers with different sessionIds will hash to different stripes (usually;
+     * 1/256 stripe collision is still possible with 256 stripes).
+     */
+    String sessionId() {
+      if (sessionId != null) return sessionId;
+      var store = cookies.getCookieStore();
+      String cookieSession =
+          store.getCookies().stream()
+              .filter(c -> "JSESSIONID".equals(c.getName()))
+              .map(c -> c.getValue())
+              .findFirst()
+              .orElse(null);
+      return cookieSession;
+    }
 
     Response login(UUID customerId) {
-      return post("/api/session", "{\"customerId\":\"" + customerId + "\"}");
+      Response r = post("/api/session", "{\"customerId\":\"" + customerId + "\"}");
+      if (r.status() == 200) {
+        try {
+          sessionId = JsonPath.read(r.body, "$.sessionId");
+        } catch (Exception ignored) {
+          // not JSON or no sessionId field — fall back to cookie-based detection
+        }
+      }
+      return r;
     }
 
     Response chat(String message) {
