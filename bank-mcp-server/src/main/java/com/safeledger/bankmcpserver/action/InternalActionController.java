@@ -28,8 +28,7 @@ import org.springframework.web.bind.annotation.RestController;
 @RestController
 public class InternalActionController {
 
-  private static final Logger log =
-      LoggerFactory.getLogger(InternalActionController.class);
+  private static final Logger log = LoggerFactory.getLogger(InternalActionController.class);
 
   /**
    * {@code summary} is built by the server from stored values only. {@code payeeNote} is the note

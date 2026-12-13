@@ -364,9 +364,9 @@ public class PendingActionService {
   /**
    * Sweep of UNKNOWN + stale CONFIRMED actions. Each action gets a fresh lease before we talk to
    * the bank — this is how we safely run two MCP instances behind the same DB without double
-   * recovery. Uses the stored idempotency key (never a new one) so the bank ledger stays the
-   * source of truth. Bounded: at most {@code limit} candidates selected from the DB (which already
-   * filters rows past next_retry_at with no active lease).
+   * recovery. Uses the stored idempotency key (never a new one) so the bank ledger stays the source
+   * of truth. Bounded: at most {@code limit} candidates selected from the DB (which already filters
+   * rows past next_retry_at with no active lease).
    */
   public int recoverUnknownActions(int limit, int maxRetries) {
     Instant now = Instant.now();
@@ -422,15 +422,13 @@ public class PendingActionService {
    *
    * <p>Bank "no record" outcome is no longer mapped straight to FAILED — the request may still be
    * in flight or the query endpoint is lagging. We keep the row in its current status, bump
-   * retryCount with exponential backoff, and let the next sweep try again after the computed
-   * wait. Only when we have authority (bank says EXECUTED with matching args, or bank says
-   * CONFIRMED + no record on a CONFIRMED-state row that never hit execute()) do we move to a
-   * terminal status.
+   * retryCount with exponential backoff, and let the next sweep try again after the computed wait.
+   * Only when we have authority (bank says EXECUTED with matching args, or bank says CONFIRMED + no
+   * record on a CONFIRMED-state row that never hit execute()) do we move to a terminal status.
    *
    * <p>Returns true iff a terminal status (EXECUTED / FAILED / REVIEW_REQUIRED) was recorded.
    */
-  boolean reconcileOne(
-      PendingAction action, int maxRetries, Instant now, UUID claimToken) {
+  boolean reconcileOne(PendingAction action, int maxRetries, Instant now, UUID claimToken) {
     // REVIEW_REQUIRED stays for human inspection — never auto-reconcile.
     if (action.status() == PendingAction.Status.REVIEW_REQUIRED) {
       repository.releaseRecoveryLease(action.id(), claimToken);
@@ -502,11 +500,7 @@ public class PendingActionService {
                   actualPayee,
                   actualAmount);
               repository.incrementRetry(
-                  action.id(),
-                  claimToken,
-                  now,
-                  "argument_mismatch_with_bank_record",
-                  maxRetries);
+                  action.id(), claimToken, now, "argument_mismatch_with_bank_record", maxRetries);
               return false; // keep in current status, retry later
             }
             // Arguments match → authoritative EXECUTED.
@@ -590,8 +584,8 @@ public class PendingActionService {
 
   /**
    * Stale CONFIRMED + no bank record → actually execute using the original idempotency key. Safe
-   * because the bank has never seen this key before (confirmed by the no-record check above).
-   * If we hit another RuntimeException we fall back to UNKNOWN — never silently retry.
+   * because the bank has never seen this key before (confirmed by the no-record check above). If we
+   * hit another RuntimeException we fall back to UNKNOWN — never silently retry.
    */
   private boolean executeAndFinish(PendingAction action, Instant now, UUID claimToken) {
     try {
@@ -640,8 +634,7 @@ public class PendingActionService {
     } catch (RuntimeException e) {
       // Re-execution crashed → UNKNOWN again, with exponential backoff.
       String reason = shortReason(e);
-      repository.incrementRetry(
-          action.id(), claimToken, now, "re_execute_failed:" + reason, 5);
+      repository.incrementRetry(action.id(), claimToken, now, "re_execute_failed:" + reason, 5);
       log.warn(
           "Stale CONFIRMED re-execution crashed (back to UNKNOWN): actionId={} reason={}",
           action.id(),

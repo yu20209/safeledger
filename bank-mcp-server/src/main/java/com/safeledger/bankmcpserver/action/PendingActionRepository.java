@@ -144,12 +144,12 @@ public class PendingActionRepository {
   }
 
   /**
-   * UNKNOWN + stale CONFIRMED rows that are both: (a) past their next_retry_at backoff window,
-   * and (b) not currently claimed by another recovery instance. REVIEW_REQUIRED is intentionally
+   * UNKNOWN + stale CONFIRMED rows that are both: (a) past their next_retry_at backoff window, and
+   * (b) not currently claimed by another recovery instance. REVIEW_REQUIRED is intentionally
    * excluded — those need a human. Bounded by limit; one sweep cannot scan the whole table.
    *
-   * <p>The claim lease itself lives in claimRecoveryLease() — this SELECT only rows whose
-   * lease is either null or expired so the next UPDATE cannot races with another instance.
+   * <p>The claim lease itself lives in claimRecoveryLease() — this SELECT only rows whose lease is
+   * either null or expired so the next UPDATE cannot races with another instance.
    */
   public List<PendingAction> findUnknown(int limit, Instant now) {
     return jdbc.query(
@@ -169,9 +169,9 @@ public class PendingActionRepository {
 
   /**
    * Atomic lease claim — conditional UPDATE only succeeds when recovery_claim IS NULL or
-   * recovery_claim_expires_at < now, giving us a "rent" on the row. The lease lasts
-   * {@code leaseSeconds} after which another instance (or the same instance on a crash-restart)
-   * can re-claim it. Returns true if this call won the lease.
+   * recovery_claim_expires_at < now, giving us a "rent" on the row. The lease lasts {@code
+   * leaseSeconds} after which another instance (or the same instance on a crash-restart) can
+   * re-claim it. Returns true if this call won the lease.
    */
   public boolean claimRecoveryLease(UUID id, UUID claimToken, Instant now, long leaseSeconds) {
     return jdbc.update(
@@ -212,12 +212,13 @@ public class PendingActionRepository {
   }
 
   /**
-   * Increment retry AND apply exponential backoff for the next sweep. Returns the new retryCount
-   * so callers can decide whether to move to REVIEW_REQUIRED. Schedule: 30s, 60s, 120s, 240s,
-   * 480s, 960s, ... capped at 24h and at {@code maxRetries} where callers should escalate.
-   * Uses base-2 exponential: 30 * 2^n seconds, which converges to a daily cadence after ~13 tries.
+   * Increment retry AND apply exponential backoff for the next sweep. Returns the new retryCount so
+   * callers can decide whether to move to REVIEW_REQUIRED. Schedule: 30s, 60s, 120s, 240s, 480s,
+   * 960s, ... capped at 24h and at {@code maxRetries} where callers should escalate. Uses base-2
+   * exponential: 30 * 2^n seconds, which converges to a daily cadence after ~13 tries.
    */
-  public int incrementRetry(UUID id, UUID claimToken, Instant now, String lastReason, int maxRetries) {
+  public int incrementRetry(
+      UUID id, UUID claimToken, Instant now, String lastReason, int maxRetries) {
     // Read current retry count first (needed to compute next_retry_at before the UPDATE).
     Integer current =
         jdbc.queryForObject(

@@ -68,12 +68,14 @@ public class AgentService {
 
   private static final Logger log = LoggerFactory.getLogger(AgentService.class);
 
-  /** Striped locks serialise concurrent HTTP turns within the same customer session. The stripe
-   *  count is a power of two so {@code floorMod(sessionId.hashCode(), N)} spreads uniformly.
-   *  Different sessions hash to different stripes → true parallelism; the same session always
-   *  hits the same stripe → the second concurrent turn blocks until the first completes.
-   *  This prevents two parallel turns from racing on ChatMemory writes, BusinessState updates,
-   *  or duplicate PENDING creations. */
+  /**
+   * Striped locks serialise concurrent HTTP turns within the same customer session. The stripe
+   * count is a power of two so {@code floorMod(sessionId.hashCode(), N)} spreads uniformly.
+   * Different sessions hash to different stripes → true parallelism; the same session always hits
+   * the same stripe → the second concurrent turn blocks until the first completes. This prevents
+   * two parallel turns from racing on ChatMemory writes, BusinessState updates, or duplicate
+   * PENDING creations.
+   */
   private static final int TURN_LOCK_STRIPES = 256;
 
   static final String TIMEOUT_REPLY =
@@ -220,7 +222,8 @@ public class AgentService {
                 return result;
               } catch (RuntimeException e) {
                 observation.error(e);
-                log.error("Chat turn crashed for session={}: {}", session.sessionId(), e.getMessage());
+                log.error(
+                    "Chat turn crashed for session={}: {}", session.sessionId(), e.getMessage());
                 throw e;
               } finally {
                 observation.stop();
