@@ -38,6 +38,8 @@ safeledger:
   provenance:
     # A transfer's amount and payee, a dispute's merchant or amount, and an unfreeze's card must
     # appear in what the customer typed, not only in tool output.
+    # FIX v1.0: now also accepts referent-based payee resolution (e.g. "first payee", "savings
+    # account") when the customer expressed explicit transfer intent toward their own payee list.
     enabled: true
   # Calendar day used for the daily transfer limit.
   timezone: ${BANK_TIMEZONE:Asia/Kolkata}

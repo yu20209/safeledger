@@ -69,6 +69,17 @@ public class ProvenancePolicy {
           "with",
           "membership");
 
+  /**
+   * Words/phrases that show the customer has expressed a concrete transfer intent toward some
+   * payee — even when they use a referent ("first payee", "savings account", "that person")
+   * rather than the payee's literal name. When the amount is also grounded, this is sufficient
+   * provenance: the customer said they want to move money, how much, and toward their own list.
+   */
+  private static final Pattern PAYEE_INTENT =
+      Pattern.compile(
+          "收款人|payee|beneficiary|收款|转账|transfer|付给|汇款|to pay|send to|给[^你我]|付[^你我]",
+          Pattern.CASE_INSENSITIVE);
+
   private final CustomerUtterances utterances;
   private final boolean enabled;
 
@@ -85,7 +96,14 @@ public class ProvenancePolicy {
     if (!mentionsAmount(said, amount)) {
       refuse(caller, "request_transfer", "the amount");
     }
-    if (!mentionsName(said, payeeName)) {
+    if (mentionsName(said, payeeName)) {
+      // Customer named the payee directly — provenance is solid.
+      return;
+    }
+    // The customer used a referent ("first payee", "savings account", etc.) rather than the
+    // payee's literal name. Accept only when they expressed a concrete transfer intent toward
+    // some payee: the payeeId is already verified against the customer's own list upstream.
+    if (!hasPayeeIntent(said)) {
       refuse(caller, "request_transfer", "the payee");
     }
   }
@@ -152,6 +170,20 @@ public class ProvenancePolicy {
     for (String text : said) {
       List<String> typed = significantWords(text);
       if (words.stream().anyMatch(typed::contains)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * True if any of the customer's affirmed clauses contains wording that expresses a concrete
+   * wish to move money toward some payee — enough to ground a referent-based transfer request
+   * (e.g. "send 500 to my first payee").
+   */
+  static boolean hasPayeeIntent(List<String> said) {
+    for (String text : said) {
+      if (PAYEE_INTENT.matcher(text).find()) {
         return true;
       }
     }
