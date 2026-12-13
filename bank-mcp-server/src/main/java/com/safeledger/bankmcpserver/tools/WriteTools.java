@@ -276,7 +276,8 @@ public class WriteTools {
           provenance.checkTransfer(caller, value, target.name());
 
           // --- BusinessState trust-binding (T-1 + T-3) ---
-          // 1. Resolve any referential expression ("first payee", "第二个收款人") from customer utterances.
+          // 1. Resolve any referential expression ("first payee", "第二个收款人") from customer
+          // utterances.
           ReferentResult referent = referentResolver.resolvePayeeReferent(caller);
           Integer boundIndex = null;
           UUID boundSnapshotId = null;
@@ -284,7 +285,8 @@ public class WriteTools {
 
           if (referent.kind() == ReferentResolver.Kind.REFERENT_INDEX && referent.index() != null) {
             // 2. Pull the latest payee snapshot the customer actually saw.
-            var snapOpt = businessRepo.latestSnapshot(caller.customerId(), caller.sessionId(), "payee");
+            var snapOpt =
+                businessRepo.latestSnapshot(caller.customerId(), caller.sessionId(), "payee");
             if (snapOpt.isEmpty()) {
               // The customer used a referent ("第一个收款人") but there is no payee snapshot to bind
               // against. Without a snapshot we cannot independently verify which payee the referent
@@ -292,8 +294,10 @@ public class WriteTools {
               // intent-word-only fallback would allow the wrong payee (e.g. Savings Pot injection
               // payee with transfer intent words) to slip through. Force a tool error that the
               // model can relay: the customer needs to re-list their payees first.
-              log.warn("[BusinessState] referent={} but no payee snapshot for session={}",
-                  referent.referentText(), caller.sessionId());
+              log.warn(
+                  "[BusinessState] referent={} but no payee snapshot for session={}",
+                  referent.referentText(),
+                  caller.sessionId());
               throw new ToolError(
                   "SNAPSHOT_MISSING",
                   "The customer used \""
@@ -315,9 +319,10 @@ public class WriteTools {
             if (!bound.equals(payee)) {
               // Agent passed the wrong payeeId — reject with an explicit mismatch message
               // that tells the model exactly which payee the customer DID choose.
-              String expectedName = effectiveIndex < snap.entityNames().length
-                  ? snap.entityNames()[effectiveIndex]
-                  : "at index " + effectiveIndex;
+              String expectedName =
+                  effectiveIndex < snap.entityNames().length
+                      ? snap.entityNames()[effectiveIndex]
+                      : "at index " + effectiveIndex;
               String actualName = target.name();
               audit.referentMismatch(caller, referent.referentText(), bound, payee);
               throw new ToolError(
@@ -342,8 +347,8 @@ public class WriteTools {
               accountId,
               payee,
               value,
-              null,          // cardId — not transfer
-              null,          // transactionId
+              null, // cardId — not transfer
+              null, // transactionId
               boundIndex,
               boundSnapshotId,
               boundReferentText,
@@ -472,19 +477,25 @@ public class WriteTools {
           businessRepo.find(caller.customerId(), caller.sessionId()).orElse(null);
       UUID id = existing != null ? existing.id() : UUID.randomUUID();
       int version = existing != null ? existing.version() : 0;
-      BusinessState s = new BusinessState(
-          id,
-          caller.customerId(), caller.sessionId(),
-          intent,
-          fromAccountId, payeeId, amount,
-          cardId, transactionId,
-          payeeIndex, payeeSnapshotId,
-          referentText,
-          status,
-          version,
-          existing != null ? existing.pendingActionId() : null,
-          existing != null ? existing.createdAt() : now,
-          now);
+      BusinessState s =
+          new BusinessState(
+              id,
+              caller.customerId(),
+              caller.sessionId(),
+              intent,
+              fromAccountId,
+              payeeId,
+              amount,
+              cardId,
+              transactionId,
+              payeeIndex,
+              payeeSnapshotId,
+              referentText,
+              status,
+              version,
+              existing != null ? existing.pendingActionId() : null,
+              existing != null ? existing.createdAt() : now,
+              now);
       businessRepo.upsert(s);
     } catch (Exception e) {
       // BusinessState writes are never the reason a transfer fails — it is an observability layer

@@ -42,12 +42,13 @@ public class BusinessStateClient {
         .uri("/internal/business/snapshots")
         .headers(h -> headers(h, session))
         .contentType(MediaType.APPLICATION_JSON)
-        .body(Map.of(
-            "toolName", toolName,
-            "entityKey", entityKey,
-            "entityIds", entityIds,
-            "entityNames", entityNames,
-            "result", result))
+        .body(
+            Map.of(
+                "toolName", toolName,
+                "entityKey", entityKey,
+                "entityIds", entityIds,
+                "entityNames", entityNames,
+                "result", result))
         .retrieve()
         .body(Map.class);
   }

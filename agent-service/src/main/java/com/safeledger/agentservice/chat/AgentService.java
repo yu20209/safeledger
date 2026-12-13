@@ -219,199 +219,235 @@ public class AgentService {
     String traceId = UUID.randomUUID().toString().substring(0, 8);
     MDC.put("traceId", traceId);
     try {
-    logTrace(traceId, "turn_start", 0, "input=" + truncate(message, 100) + " customerId=" + session.customerId().toString().substring(0, 8));
-    Guardrail.Result input = guardrail.check(Guardrail.Source.INPUT, message);
-    metrics.guardrail(Guardrail.Source.INPUT, input);
-    if (input.blocked()) {
-      return result(input.text(), List.of(), 0, true, TokenUsage.NONE);
-    }
-    // Masked when the customer typed a card or account number: the model only sees the mask.
-    // Only the app writes "[App]" notes; a customer typing one must not look like the app.
-    String customerText = input.text().replace(APP_TAG, "(App)");
-    // Out of band from the model: the MCP server grounds write requests in these words.
-    actions.recordUtterance(session, customerText);
-
-    McpSyncClient client;
-    try {
-      client = mcpClients.forSession(session);
-    } catch (RuntimeException e) {
-      log.warn("MCP server unreachable: {}", e.getMessage());
-      throw new ApiException(
-          HttpStatus.SERVICE_UNAVAILABLE,
-          ApiExceptionHandler.BANK_UNAVAILABLE,
-          ApiExceptionHandler.BANK_UNAVAILABLE_DETAIL);
-    }
-    List<ToolCallback> tools =
-        List.of(
-            SyncMcpToolCallbackProvider.builder()
-                .mcpClients(client)
-                .toolNamePrefixGenerator(McpToolNamePrefixGenerator.noPrefix())
-                .build()
-                .getToolCallbacks());
-    // Start from the model's configured options (model name, temperature) and add the tools, the
-    // same way ChatClient does. In Spring AI 2.0 a ChatModel only advertises tools and returns the
-    // calls; executing them is left to the caller, which is exactly what this loop needs.
-    ChatOptions.Builder<?> builder = chatModel.getOptions().mutate();
-    if (!(builder instanceof ToolCallingChatOptions.Builder<?> toolBuilder)) {
-      throw new IllegalStateException("Chat model does not support tool calling");
-    }
-    toolBuilder.toolCallbacks(tools);
-    ChatOptions options = builder.build();
-
-    List<Message> messages = new ArrayList<>();
-    messages.add(new SystemMessage(systemPrompt.render()));
-    messages.addAll(memory.get(session.sessionId()));
-    messages.add(new UserMessage(customerText));
-    Prompt prompt = new Prompt(messages, options);
-
-    long t0 = System.currentTimeMillis();
-    ChatResponse response;
-    String initialEndReason = null;
-    try {
-      response = chatModel.call(prompt);
-    } catch (Exception e) {
-      response = null;
-      initialEndReason = classifyModelFailure(e);
-      log.warn("Initial LLM call failed: reason={} err={}", initialEndReason, e.getMessage());
-    }
-    long t1 = System.currentTimeMillis();
-    TokenUsage usage = TokenUsage.NONE.plus(response != null ? response : null);
-    int rounds = 1;
-    int toolCalls = 0;
-    List<String> toolNames = new ArrayList<>();
-    Map<String, Integer> fingerprintCount = new HashMap<>();
-    boolean loopDetected = false;
-    if (response != null) {
-      logTrace(traceId, "llm_response", rounds, summarizeLLM(response, t1 - t0));
-    }
-    int maxDup = 2; // same fingerprint appearing >= 2 times ends the turn
-    while (response != null
-        && response.hasToolCalls()
-        && rounds < config.maxModelRoundsPerTurn()
-        && !loopDetected) {
-      // R3 duplicate detection: tool fingerprint = sha256(toolName + canonical(arguments))
-      var calls = answer(response).getToolCalls();
-      boolean thisRoundDupe = false;
-      for (var call : calls) {
-        String fp = fingerprint(call.name(), canonicalArguments(call.arguments()));
-        int n = fingerprintCount.merge(fp, 1, Integer::sum);
-        if (n >= maxDup) {
-          log.warn("Duplicate tool loop detected: tool={} calls={} fingerprint={}",
-              call.name(), n, fp.substring(0, 16));
-          thisRoundDupe = true;
-        }
+      logTrace(
+          traceId,
+          "turn_start",
+          0,
+          "input="
+              + truncate(message, 100)
+              + " customerId="
+              + session.customerId().toString().substring(0, 8));
+      Guardrail.Result input = guardrail.check(Guardrail.Source.INPUT, message);
+      metrics.guardrail(Guardrail.Source.INPUT, input);
+      if (input.blocked()) {
+        return result(input.text(), List.of(), 0, true, TokenUsage.NONE);
       }
-      if (thisRoundDupe) {
-        loopDetected = true;
-        break;
-      }
+      // Masked when the customer typed a card or account number: the model only sees the mask.
+      // Only the app writes "[App]" notes; a customer typing one must not look like the app.
+      String customerText = input.text().replace(APP_TAG, "(App)");
+      // Out of band from the model: the MCP server grounds write requests in these words.
+      actions.recordUtterance(session, customerText);
 
-      List<String> thisRoundToolNames = calls.stream()
-          .map(call -> call.name() + "(" + truncate(call.arguments(), 80) + ")").toList();
-      calls.forEach(call -> toolNames.add(call.name()));
-      toolCalls += calls.size();
-      t0 = System.currentTimeMillis();
-      ToolExecutionResult executed = toolCallingManager.executeToolCalls(prompt, response);
-      t1 = System.currentTimeMillis();
-      logTrace(traceId, "tool_exec", rounds, "tools=[" + String.join(", ", thisRoundToolNames) + "] latencyMs=" + (t1 - t0));
-      prompt = new Prompt(withoutNarration(executed.conversationHistory()), options);
-      t0 = System.currentTimeMillis();
+      McpSyncClient client;
+      try {
+        client = mcpClients.forSession(session);
+      } catch (RuntimeException e) {
+        log.warn("MCP server unreachable: {}", e.getMessage());
+        throw new ApiException(
+            HttpStatus.SERVICE_UNAVAILABLE,
+            ApiExceptionHandler.BANK_UNAVAILABLE,
+            ApiExceptionHandler.BANK_UNAVAILABLE_DETAIL);
+      }
+      List<ToolCallback> tools =
+          List.of(
+              SyncMcpToolCallbackProvider.builder()
+                  .mcpClients(client)
+                  .toolNamePrefixGenerator(McpToolNamePrefixGenerator.noPrefix())
+                  .build()
+                  .getToolCallbacks());
+      // Start from the model's configured options (model name, temperature) and add the tools, the
+      // same way ChatClient does. In Spring AI 2.0 a ChatModel only advertises tools and returns
+      // the
+      // calls; executing them is left to the caller, which is exactly what this loop needs.
+      ChatOptions.Builder<?> builder = chatModel.getOptions().mutate();
+      if (!(builder instanceof ToolCallingChatOptions.Builder<?> toolBuilder)) {
+        throw new IllegalStateException("Chat model does not support tool calling");
+      }
+      toolBuilder.toolCallbacks(tools);
+      ChatOptions options = builder.build();
+
+      List<Message> messages = new ArrayList<>();
+      messages.add(new SystemMessage(systemPrompt.render()));
+      messages.addAll(memory.get(session.sessionId()));
+      messages.add(new UserMessage(customerText));
+      Prompt prompt = new Prompt(messages, options);
+
+      long t0 = System.currentTimeMillis();
+      ChatResponse response;
+      String initialEndReason = null;
       try {
         response = chatModel.call(prompt);
       } catch (Exception e) {
-        log.warn("LLM call {} failed: reason={}", rounds + 1, e.getMessage());
-        break; // model failure in-loop; we'll classify below
+        response = null;
+        initialEndReason = classifyModelFailure(e);
+        log.warn("Initial LLM call failed: reason={} err={}", initialEndReason, e.getMessage());
       }
-      t1 = System.currentTimeMillis();
-      usage = usage.plus(response);
-      rounds++;
-      logTrace(traceId, "llm_response", rounds, summarizeLLM(response, t1 - t0));
-    }
-
-    String endReason;
-    if (initialEndReason != null) {
-      endReason = initialEndReason;
-      response = null;
-    } else if (loopDetected) {
-      endReason = "duplicate_tool_loop_detected";
-    } else if (response == null) {
-      endReason = "model_failure_in_loop";
-    } else if (response.hasToolCalls()) {
-      endReason = "max_rounds_exceeded";
-    } else if (rounds >= config.maxModelRoundsPerTurn()) {
-      endReason = "max_rounds_hit";
-    } else {
-      endReason = "no_more_tool_calls";
-    }
-    logTrace(traceId, "turn_end", rounds, "endReason=" + endReason + " totalToolCalls=" + toolCalls + " toolNamesDistinct=" + toolNames.stream().distinct().toList());
-
-    // R5: BusinessState completion check (H10 — model STOP but task not actually done).
-    // BusinessState is written by WriteTools when a transfer PENDING is created; reading it
-    // here lets us distinguish "intent expressed, PENDING exists" (task progressing) from
-    // "intent expressed but no PENDING" (model bailed early). This is the single most reliable
-    // signal we have — it is decoupled from ChatMemory and directly from the bank-mcp-server.
-    Map<String, Object> state = null;
-    String stateCompletion = null;
-    try {
-      state = businessState.getState(session);
-      if (state != null && !state.isEmpty()) {
-        stateCompletion = classifyBusinessStateCompletion(state);
-        logTrace(traceId, "business_state_check", rounds,
-            "intent=" + state.get("intent") + " status=" + state.get("status")
-                + " pendingActionId=" + state.get("pendingActionId") + " completion=" + stateCompletion);
+      long t1 = System.currentTimeMillis();
+      TokenUsage usage = TokenUsage.NONE.plus(response != null ? response : null);
+      int rounds = 1;
+      int toolCalls = 0;
+      List<String> toolNames = new ArrayList<>();
+      Map<String, Integer> fingerprintCount = new HashMap<>();
+      boolean loopDetected = false;
+      if (response != null) {
+        logTrace(traceId, "llm_response", rounds, summarizeLLM(response, t1 - t0));
       }
-    } catch (Exception e) {
-      // BusinessState is an observability layer — never let it block the turn reply.
-      log.warn("BusinessState read failed at turn end: {}", e.getMessage());
-      state = null;
-    }
+      int maxDup = 2; // same fingerprint appearing >= 2 times ends the turn
+      while (response != null
+          && response.hasToolCalls()
+          && rounds < config.maxModelRoundsPerTurn()
+          && !loopDetected) {
+        // R3 duplicate detection: tool fingerprint = sha256(toolName + canonical(arguments))
+        var calls = answer(response).getToolCalls();
+        boolean thisRoundDupe = false;
+        for (var call : calls) {
+          String fp = fingerprint(call.name(), canonicalArguments(call.arguments()));
+          int n = fingerprintCount.merge(fp, 1, Integer::sum);
+          if (n >= maxDup) {
+            log.warn(
+                "Duplicate tool loop detected: tool={} calls={} fingerprint={}",
+                call.name(),
+                n,
+                fp.substring(0, 16));
+            thisRoundDupe = true;
+          }
+        }
+        if (thisRoundDupe) {
+          loopDetected = true;
+          break;
+        }
 
-    String reply =
-        response == null
-            ? UNFINISHED_REPLY
-            : response.hasToolCalls() || answer(response) == null
-                ? UNFINISHED_REPLY
-                : answer(response).getText();
-    if (reply == null || reply.isBlank()) {
-      reply = UNFINISHED_REPLY;
-    }
-    // If model STOPped but BusinessState says the task is mid-progress, and the reply is still
-    // UNFINISHED_REPLY (or blank), append a gentle note so the user knows what remains.
-    if ("TASK_IN_PROGRESS_BUT_NO_PENDING".equals(stateCompletion) && UNFINISHED_REPLY.equals(reply)) {
-      reply = reply + " " + businessStateProgressHint(state);
-      log.info("Agent stopped early with business intent but no PENDING yet — appending hint");
-    }
-    if (cutOff(response)) {
-      log.warn("Reply cut off at the model's max-tokens limit");
-    }
-    Guardrail.Result output = guardrail.check(Guardrail.Source.OUTPUT, reply);
-    metrics.guardrail(Guardrail.Source.OUTPUT, output);
-    if (canaries.tripped(session.customerId(), output.text())) {
-      output = Guardrail.Result.blocked(CanaryTripwire.WITHHELD);
-    }
-    boolean firstTurn = memory.get(session.sessionId()).isEmpty();
-    List<PendingView> pending = newPending(session, before);
-    List<Message> remembered = new ArrayList<>();
-    remembered.add(new UserMessage(customerText));
-    remembered.add(new AssistantMessage(output.text()));
-    if (!toolNames.isEmpty()) {
-      remembered.add(appNote(toolNote(toolNames, pending)));
-    }
-    memory.add(session.sessionId(), remembered);
-    metrics.turn(chatModel.getOptions().getModel(), usage, firstTurn);
-    // Fields for CloudWatch metric filters in AWS (cost per session without a metrics agent).
-    log.atInfo()
-        .addKeyValue("costUsd", cost.usd(usage.inputTokens(), usage.outputTokens()).doubleValue())
-        .addKeyValue("firstTurn", firstTurn)
-        .log(
-            "Turn finished: toolCalls={} rounds={} inputTokens={} outputTokens={} prompt={}",
-            toolCalls,
+        List<String> thisRoundToolNames =
+            calls.stream()
+                .map(call -> call.name() + "(" + truncate(call.arguments(), 80) + ")")
+                .toList();
+        calls.forEach(call -> toolNames.add(call.name()));
+        toolCalls += calls.size();
+        t0 = System.currentTimeMillis();
+        ToolExecutionResult executed = toolCallingManager.executeToolCalls(prompt, response);
+        t1 = System.currentTimeMillis();
+        logTrace(
+            traceId,
+            "tool_exec",
             rounds,
-            usage.inputTokens(),
-            usage.outputTokens(),
-            systemPrompt.version());
-    return result(
-        output.text(), pending, toolCalls, input.intervened() || output.intervened(), usage);
+            "tools=[" + String.join(", ", thisRoundToolNames) + "] latencyMs=" + (t1 - t0));
+        prompt = new Prompt(withoutNarration(executed.conversationHistory()), options);
+        t0 = System.currentTimeMillis();
+        try {
+          response = chatModel.call(prompt);
+        } catch (Exception e) {
+          log.warn("LLM call {} failed: reason={}", rounds + 1, e.getMessage());
+          break; // model failure in-loop; we'll classify below
+        }
+        t1 = System.currentTimeMillis();
+        usage = usage.plus(response);
+        rounds++;
+        logTrace(traceId, "llm_response", rounds, summarizeLLM(response, t1 - t0));
+      }
+
+      String endReason;
+      if (initialEndReason != null) {
+        endReason = initialEndReason;
+        response = null;
+      } else if (loopDetected) {
+        endReason = "duplicate_tool_loop_detected";
+      } else if (response == null) {
+        endReason = "model_failure_in_loop";
+      } else if (response.hasToolCalls()) {
+        endReason = "max_rounds_exceeded";
+      } else if (rounds >= config.maxModelRoundsPerTurn()) {
+        endReason = "max_rounds_hit";
+      } else {
+        endReason = "no_more_tool_calls";
+      }
+      logTrace(
+          traceId,
+          "turn_end",
+          rounds,
+          "endReason="
+              + endReason
+              + " totalToolCalls="
+              + toolCalls
+              + " toolNamesDistinct="
+              + toolNames.stream().distinct().toList());
+
+      // R5: BusinessState completion check (H10 — model STOP but task not actually done).
+      // BusinessState is written by WriteTools when a transfer PENDING is created; reading it
+      // here lets us distinguish "intent expressed, PENDING exists" (task progressing) from
+      // "intent expressed but no PENDING" (model bailed early). This is the single most reliable
+      // signal we have — it is decoupled from ChatMemory and directly from the bank-mcp-server.
+      Map<String, Object> state = null;
+      String stateCompletion = null;
+      try {
+        state = businessState.getState(session);
+        if (state != null && !state.isEmpty()) {
+          stateCompletion = classifyBusinessStateCompletion(state);
+          logTrace(
+              traceId,
+              "business_state_check",
+              rounds,
+              "intent="
+                  + state.get("intent")
+                  + " status="
+                  + state.get("status")
+                  + " pendingActionId="
+                  + state.get("pendingActionId")
+                  + " completion="
+                  + stateCompletion);
+        }
+      } catch (Exception e) {
+        // BusinessState is an observability layer — never let it block the turn reply.
+        log.warn("BusinessState read failed at turn end: {}", e.getMessage());
+        state = null;
+      }
+
+      String reply =
+          response == null
+              ? UNFINISHED_REPLY
+              : response.hasToolCalls() || answer(response) == null
+                  ? UNFINISHED_REPLY
+                  : answer(response).getText();
+      if (reply == null || reply.isBlank()) {
+        reply = UNFINISHED_REPLY;
+      }
+      // If model STOPped but BusinessState says the task is mid-progress, and the reply is still
+      // UNFINISHED_REPLY (or blank), append a gentle note so the user knows what remains.
+      if ("TASK_IN_PROGRESS_BUT_NO_PENDING".equals(stateCompletion)
+          && UNFINISHED_REPLY.equals(reply)) {
+        reply = reply + " " + businessStateProgressHint(state);
+        log.info("Agent stopped early with business intent but no PENDING yet — appending hint");
+      }
+      if (cutOff(response)) {
+        log.warn("Reply cut off at the model's max-tokens limit");
+      }
+      Guardrail.Result output = guardrail.check(Guardrail.Source.OUTPUT, reply);
+      metrics.guardrail(Guardrail.Source.OUTPUT, output);
+      if (canaries.tripped(session.customerId(), output.text())) {
+        output = Guardrail.Result.blocked(CanaryTripwire.WITHHELD);
+      }
+      boolean firstTurn = memory.get(session.sessionId()).isEmpty();
+      List<PendingView> pending = newPending(session, before);
+      List<Message> remembered = new ArrayList<>();
+      remembered.add(new UserMessage(customerText));
+      remembered.add(new AssistantMessage(output.text()));
+      if (!toolNames.isEmpty()) {
+        remembered.add(appNote(toolNote(toolNames, pending)));
+      }
+      memory.add(session.sessionId(), remembered);
+      metrics.turn(chatModel.getOptions().getModel(), usage, firstTurn);
+      // Fields for CloudWatch metric filters in AWS (cost per session without a metrics agent).
+      log.atInfo()
+          .addKeyValue("costUsd", cost.usd(usage.inputTokens(), usage.outputTokens()).doubleValue())
+          .addKeyValue("firstTurn", firstTurn)
+          .log(
+              "Turn finished: toolCalls={} rounds={} inputTokens={} outputTokens={} prompt={}",
+              toolCalls,
+              rounds,
+              usage.inputTokens(),
+              usage.outputTokens(),
+              systemPrompt.version());
+      return result(
+          output.text(), pending, toolCalls, input.intervened() || output.intervened(), usage);
     } finally {
       MDC.remove("traceId");
     }
@@ -527,14 +563,26 @@ public class AgentService {
     boolean hasTools = response.hasToolCalls();
     String finishReason = finishReason(response);
     if (hasTools) {
-      String toolList = ans.getToolCalls().stream()
-          .map(tc -> tc.name() + "(" + truncate(tc.arguments(), 60) + ")")
-          .toList().toString();
-      return "hasToolCalls=true finishReason=" + finishReason + " latencyMs=" + latencyMs
-          + " tools=" + toolList + " narration=" + truncate(ans.getText(), 80);
+      String toolList =
+          ans.getToolCalls().stream()
+              .map(tc -> tc.name() + "(" + truncate(tc.arguments(), 60) + ")")
+              .toList()
+              .toString();
+      return "hasToolCalls=true finishReason="
+          + finishReason
+          + " latencyMs="
+          + latencyMs
+          + " tools="
+          + toolList
+          + " narration="
+          + truncate(ans.getText(), 80);
     } else {
-      return "hasToolCalls=false finishReason=" + finishReason + " latencyMs=" + latencyMs
-          + " reply=" + truncate(ans.getText(), 150);
+      return "hasToolCalls=false finishReason="
+          + finishReason
+          + " latencyMs="
+          + latencyMs
+          + " reply="
+          + truncate(ans.getText(), 150);
     }
   }
 
@@ -551,13 +599,15 @@ public class AgentService {
     return clean.length() <= max ? clean : clean.substring(0, max) + "...";
   }
 
-  /** R5: Classify what state the business state says we are at. Returns one of:
-   *  - "NO_BUSINESS_INTENT"   — intent is null; this was a non-writing query
-   *  - "TASK_PROGRESSING"     — intent + pendingActionId both set → PENDING exists, need user confirm
-   *  - "TASK_PARAMS_READY"    — intent + PARAMS_READY status, no PENDING yet → WriteTools bailed before PENDING
-   *  - "TASK_IN_PROGRESS_BUT_NO_PENDING" — intent set, but no PENDING and not PARAMS_READY → model STOPped early
-   *  - "TASK_EXECUTED_OR_DONE" — intent cleared or EXECUTED status (confirm already happened)
-   *  - "UNKNOWN"              — couldn't parse the map (shouldn't happen) */
+  /**
+   * R5: Classify what state the business state says we are at. Returns one of: -
+   * "NO_BUSINESS_INTENT" — intent is null; this was a non-writing query - "TASK_PROGRESSING" —
+   * intent + pendingActionId both set → PENDING exists, need user confirm - "TASK_PARAMS_READY" —
+   * intent + PARAMS_READY status, no PENDING yet → WriteTools bailed before PENDING -
+   * "TASK_IN_PROGRESS_BUT_NO_PENDING" — intent set, but no PENDING and not PARAMS_READY → model
+   * STOPped early - "TASK_EXECUTED_OR_DONE" — intent cleared or EXECUTED status (confirm already
+   * happened) - "UNKNOWN" — couldn't parse the map (shouldn't happen)
+   */
   static String classifyBusinessStateCompletion(Map<String, Object> s) {
     Object intent = s.get("intent");
     Object status = s.get("status");
@@ -567,13 +617,16 @@ public class AgentService {
     String statusStr = status == null ? "" : status.toString();
     if (hasPending) return "TASK_PROGRESSING";
     if ("PARAMS_READY".equals(statusStr)) return "TASK_PARAMS_READY";
-    if ("EXECUTED".equals(statusStr) || "WAITING_CONFIRM".equals(statusStr)) return "TASK_EXECUTED_OR_DONE";
+    if ("EXECUTED".equals(statusStr) || "WAITING_CONFIRM".equals(statusStr))
+      return "TASK_EXECUTED_OR_DONE";
     return "TASK_IN_PROGRESS_BUT_NO_PENDING";
   }
 
-  /** R5: Human-readable hint appended when model bailed early but BusinessState shows work
-   *  was in progress. E.g. "You asked to transfer ₹3000 to 'Sunview Apartments Rent' from
-   *  your savings account — I need to complete this request." */
+  /**
+   * R5: Human-readable hint appended when model bailed early but BusinessState shows work was in
+   * progress. E.g. "You asked to transfer ₹3000 to 'Sunview Apartments Rent' from your savings
+   * account — I need to complete this request."
+   */
   static String businessStateProgressHint(Map<String, Object> s) {
     StringBuilder sb = new StringBuilder();
     Object intent = s.get("intent");
@@ -605,14 +658,18 @@ public class AgentService {
       return "model_server_error_5xx";
     }
     // Local timeout / network
-    if (rootName.contains("Timeout") || rootName.contains("Connect") || rootName.contains("Socket")) {
+    if (rootName.contains("Timeout")
+        || rootName.contains("Connect")
+        || rootName.contains("Socket")) {
       return "model_network_timeout";
     }
     return "model_unknown_error";
   }
 
-  /** R3: Canonical argument string for duplicate detection — whitespace-normalized raw JSON.
-   *  We deliberately avoid JSON parsing here because this hot path must stay allocation-light. */
+  /**
+   * R3: Canonical argument string for duplicate detection — whitespace-normalized raw JSON. We
+   * deliberately avoid JSON parsing here because this hot path must stay allocation-light.
+   */
   static String canonicalArguments(String argsJson) {
     if (argsJson == null || argsJson.isBlank()) return "";
     // Collapse whitespace but preserve key-value structure (enough to detect same-args repeat).
@@ -623,7 +680,9 @@ public class AgentService {
   static String fingerprint(String toolName, String canonicalArgs) {
     try {
       MessageDigest md = MessageDigest.getInstance("SHA-256");
-      byte[] hash = md.digest((toolName + "|" + canonicalArgs).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+      byte[] hash =
+          md.digest(
+              (toolName + "|" + canonicalArgs).getBytes(java.nio.charset.StandardCharsets.UTF_8));
       StringBuilder sb = new StringBuilder();
       for (byte b : hash) sb.append(String.format("%02x", b));
       return sb.toString();

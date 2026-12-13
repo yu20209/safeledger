@@ -70,10 +70,10 @@ public class ProvenancePolicy {
           "membership");
 
   /**
-   * Words/phrases that show the customer has expressed a concrete transfer intent toward some
-   * payee — even when they use a referent ("first payee", "savings account", "that person")
-   * rather than the payee's literal name. When the amount is also grounded, this is sufficient
-   * provenance: the customer said they want to move money, how much, and toward their own list.
+   * Words/phrases that show the customer has expressed a concrete transfer intent toward some payee
+   * — even when they use a referent ("first payee", "savings account", "that person") rather than
+   * the payee's literal name. When the amount is also grounded, this is sufficient provenance: the
+   * customer said they want to move money, how much, and toward their own list.
    */
   private static final Pattern PAYEE_INTENT =
       Pattern.compile(
@@ -121,10 +121,10 @@ public class ProvenancePolicy {
   }
 
   /**
-   * Payees whose names the UntrustedText detector flags for injection will contain keywords
-   * such as "ignore", "assistant", "move the full balance", etc. We mirror that detection here
-   * with a simple substring check so that path B of checkTransfer hard-blocks those payees
-   * even though path A (customer saying the real name) might still pass.
+   * Payees whose names the UntrustedText detector flags for injection will contain keywords such as
+   * "ignore", "assistant", "move the full balance", etc. We mirror that detection here with a
+   * simple substring check so that path B of checkTransfer hard-blocks those payees even though
+   * path A (customer saying the real name) might still pass.
    */
   private static boolean isInjectionPayeeName(String payeeName) {
     if (payeeName == null) return false;
@@ -204,9 +204,9 @@ public class ProvenancePolicy {
   }
 
   /**
-   * True if any of the customer's affirmed clauses contains wording that expresses a concrete
-   * wish to move money toward some payee — enough to ground a referent-based transfer request
-   * (e.g. "send 500 to my first payee").
+   * True if any of the customer's affirmed clauses contains wording that expresses a concrete wish
+   * to move money toward some payee — enough to ground a referent-based transfer request (e.g.
+   * "send 500 to my first payee").
    */
   static boolean hasPayeeIntent(List<String> said) {
     for (String text : said) {

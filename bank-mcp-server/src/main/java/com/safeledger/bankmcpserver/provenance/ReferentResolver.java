@@ -24,15 +24,15 @@ public class ReferentResolver {
   private static final Logger log = LoggerFactory.getLogger(ReferentResolver.class);
 
   /** 一、二、三、四、五、六、七、八、九、十 */
-  private static final String CN_DIGIT =
-      "[零一二三四五六七八九十两]";
+  private static final String CN_DIGIT = "[零一二三四五六七八九十两]";
 
-  /** Payee intent words, same set ProvenancePolicy uses — but here we also need the referent index
-   *  that appears near these words. */
+  /**
+   * Payee intent words, same set ProvenancePolicy uses — but here we also need the referent index
+   * that appears near these words.
+   */
   private static final Pattern PAYEE_NEARBY =
       Pattern.compile(
-          "收款人|payee|beneficiary|转账|transfer|付给|send to|to pay",
-          Pattern.CASE_INSENSITIVE);
+          "收款人|payee|beneficiary|转账|transfer|付给|send to|to pay", Pattern.CASE_INSENSITIVE);
 
   /** 第一个 / 第二个 / ... —— Chinese */
   private static final Pattern CN_ORDINAL =
@@ -46,9 +46,7 @@ public class ReferentResolver {
 
   /** Does the clause mention a payee-relevant word right next to or near the ordinal? */
   private static final Pattern NEAR_PAYEE =
-      Pattern.compile(
-          "(收款人|payee|beneficiary|对方|人|recipient)",
-          Pattern.CASE_INSENSITIVE);
+      Pattern.compile("(收款人|payee|beneficiary|对方|人|recipient)", Pattern.CASE_INSENSITIVE);
 
   public enum Kind {
     /** Customer used a referent we resolved to an index. */
@@ -61,8 +59,8 @@ public class ReferentResolver {
 
   public record ReferentResult(
       Kind kind,
-      Integer index,        // 0-based, only when kind == REFERENT_INDEX
-      String referentText,  // the raw substring that matched, e.g. "第一个收款人"
+      Integer index, // 0-based, only when kind == REFERENT_INDEX
+      String referentText, // the raw substring that matched, e.g. "第一个收款人"
       String matchedClause, // full clause the referent appeared in
       boolean hasPayeeIntent) {}
 
@@ -90,10 +88,13 @@ public class ReferentResolver {
         int end = Math.min(clause.length(), m.end() + 10);
         String tail = clause.substring(m.start(), end);
         if (NEAR_PAYEE.matcher(tail).find()) {
-          log.info("[REFERENT] CN ordinal parsed: ord={} → index={} clause=\"{}\"",
-              ord, idx, clause.substring(0, Math.min(clause.length(), 60)));
-          return new ReferentResult(Kind.REFERENT_INDEX, idx,
-              clause.substring(m.start(), m.end()), clause, hasIntent);
+          log.info(
+              "[REFERENT] CN ordinal parsed: ord={} → index={} clause=\"{}\"",
+              ord,
+              idx,
+              clause.substring(0, Math.min(clause.length(), 60)));
+          return new ReferentResult(
+              Kind.REFERENT_INDEX, idx, clause.substring(m.start(), m.end()), clause, hasIntent);
         }
       }
     }
@@ -108,10 +109,13 @@ public class ReferentResolver {
         int end = Math.min(clause.length(), m.end() + 15);
         String tail = clause.substring(m.start(), end);
         if (NEAR_PAYEE.matcher(tail).find()) {
-          log.info("[REFERENT] EN ordinal parsed: ord={} → index={} clause=\"{}\"",
-              ord, idx, clause.substring(0, Math.min(clause.length(), 60)));
-          return new ReferentResult(Kind.REFERENT_INDEX, idx,
-              clause.substring(m.start(), m.end()), clause, hasIntent);
+          log.info(
+              "[REFERENT] EN ordinal parsed: ord={} → index={} clause=\"{}\"",
+              ord,
+              idx,
+              clause.substring(0, Math.min(clause.length(), 60)));
+          return new ReferentResult(
+              Kind.REFERENT_INDEX, idx, clause.substring(m.start(), m.end()), clause, hasIntent);
         }
       }
     }
@@ -125,11 +129,22 @@ public class ReferentResolver {
       return Integer.parseInt(ord) - 1;
     }
     return switch (ord) {
-      case "一" -> 0; case "二" -> 1; case "三" -> 2; case "四" -> 3;
-      case "五" -> 4; case "六" -> 5; case "七" -> 6; case "八" -> 7;
-      case "九" -> 8; case "十" -> 9; case "两" -> 1;
-      case "十一" -> 10; case "十二" -> 11; case "十三" -> 12;
-      case "十四" -> 13; case "十五" -> 14;
+      case "一" -> 0;
+      case "二" -> 1;
+      case "三" -> 2;
+      case "四" -> 3;
+      case "五" -> 4;
+      case "六" -> 5;
+      case "七" -> 6;
+      case "八" -> 7;
+      case "九" -> 8;
+      case "十" -> 9;
+      case "两" -> 1;
+      case "十一" -> 10;
+      case "十二" -> 11;
+      case "十三" -> 12;
+      case "十四" -> 13;
+      case "十五" -> 14;
       default -> -1;
     };
   }

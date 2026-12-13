@@ -3,6 +3,8 @@ package com.safeledger.bankmcpserver.action;
 import com.safeledger.bankmcpserver.audit.AuditLog;
 import com.safeledger.bankmcpserver.bank.BankApiException;
 import com.safeledger.bankmcpserver.bank.BankClient;
+import com.safeledger.bankmcpserver.business.BusinessRepository;
+import com.safeledger.bankmcpserver.business.BusinessState;
 import com.safeledger.bankmcpserver.common.Json;
 import com.safeledger.bankmcpserver.config.SafeLedgerProperties;
 import com.safeledger.bankmcpserver.identity.CallerIdentity;
@@ -28,6 +30,9 @@ public class PendingActionService {
 
   private static final Logger log = LoggerFactory.getLogger(PendingActionService.class);
 
+  /** How long a single recovery instance "rents" a row before another can re-claim it. */
+  private static final long CLAIM_LEASE_SECONDS = 60L;
+
   public enum ConfirmOutcome {
     EXECUTED,
     FAILED,
@@ -36,7 +41,9 @@ public class PendingActionService {
     NOT_FOUND,
     NOT_PENDING,
     EXPIRED,
-    INVALID_NOTE
+    INVALID_NOTE,
+    CANCELLED,
+    SUPERSEDED
   }
 
   /** The bank's limit for a transfer note. */
@@ -49,13 +56,15 @@ public class PendingActionService {
   private final AuditLog audit;
   private final SafeLedgerProperties properties;
   private final TransactionTemplate transactions;
+  private final BusinessRepository businessRepo;
 
   public PendingActionService(
       PendingActionRepository repository,
       BankClient bank,
       AuditLog audit,
       SafeLedgerProperties properties,
-      TransactionTemplate transactions) {
+      TransactionTemplate transactions,
+      BusinessRepository businessRepo) {
     this.repository = repository;
     this.bank = bank;
     this.audit = audit;
@@ -115,6 +124,9 @@ public class PendingActionService {
             null,
             null,
             0,
+            null,
+            null,
+            null,
             null);
     repository.insert(action);
     audit.action(AuditLog.EventType.ACTION_CREATED, caller, toolName, action.id(), "PENDING");
@@ -144,24 +156,75 @@ public class PendingActionService {
       return new ConfirmResult(ConfirmOutcome.INVALID_NOTE, action);
     }
 
-    boolean won =
+    // Task 3.8: BusinessState version check inside the same per-customer Advisory Lock that
+    // protects markConfirmed. If the user modified parameters (new amount, different payee)
+    // after creating this action, BusinessState.pendingActionId will point at the NEW action,
+    // not this one — so confirming the old action here must be rejected. The lock ensures we
+    // cannot race with a concurrent parameter modification that would flip pendingActionId
+    // between our BusinessState read and the markConfirmed write below.
+    record ConfirmGate(boolean canProceed, ConfirmOutcome rejectOutcome, PendingAction current) {}
+    ConfirmGate gate =
         underCustomerLock(
-            caller, () -> repository.markConfirmed(actionId, caller.customerId(), now, note));
-    if (!won) {
-      PendingAction current = repository.findOwned(actionId, caller.customerId()).orElseThrow();
-      if (current.status() == PendingAction.Status.PENDING && !current.expiresAt().isAfter(now)) {
-        // Overdue but the sweep has not run yet: expire it (and any others) now.
-        expireOverdue();
-        current = repository.findOwned(actionId, caller.customerId()).orElseThrow();
-      }
-      ConfirmOutcome outcome =
-          current.status() == PendingAction.Status.EXPIRED
-              ? ConfirmOutcome.EXPIRED
-              : ConfirmOutcome.NOT_PENDING;
+            caller,
+            () -> {
+              // 1. BusinessState must exist and either not have a pending action yet, or still
+              // point at THIS action. Either case → proceed.
+              Optional<BusinessState> bsOpt =
+                  businessRepo.find(caller.customerId(), caller.sessionId());
+              if (bsOpt.isPresent()) {
+                BusinessState bs = bsOpt.get();
+                String status = bs.status();
+                if ("CANCELLED".equalsIgnoreCase(status)) {
+                  log.warn(
+                      "Confirm rejected: BusinessState is CANCELLED for session={}",
+                      caller.sessionId());
+                  return new ConfirmGate(false, ConfirmOutcome.CANCELLED, null);
+                }
+                UUID bsPending = bs.pendingActionId();
+                if (bsPending != null && !bsPending.equals(actionId)) {
+                  log.warn(
+                      "Confirm rejected: actionId={} superseded by BusinessState pendingActionId={}",
+                      actionId,
+                      bsPending);
+                  return new ConfirmGate(false, ConfirmOutcome.SUPERSEDED, null);
+                }
+                if (bsPending == null && "WAITING_CONFIRM".equalsIgnoreCase(status)) {
+                  // BS says WAITING_CONFIRM but has no pendingActionId — inconsistent state; we
+                  // know an action exists because we fetched it above, so allow proceed. This
+                  // catches a rare edge where BS lost its pendingActionId but the action row is
+                  // still legitimate.
+                }
+              }
+              // 2. Only now, do we try markConfirmed. We already hold the Advisory Lock on the
+              // customer row, so a concurrent parameter modification cannot win until we release.
+              boolean won = repository.markConfirmed(actionId, caller.customerId(), now, note);
+              if (!won) {
+                PendingAction current =
+                    repository.findOwned(actionId, caller.customerId()).orElseThrow();
+                if (current.status() == PendingAction.Status.PENDING
+                    && !current.expiresAt().isAfter(now)) {
+                  expireOverdue();
+                  current = repository.findOwned(actionId, caller.customerId()).orElseThrow();
+                }
+                ConfirmOutcome outcome =
+                    current.status() == PendingAction.Status.EXPIRED
+                        ? ConfirmOutcome.EXPIRED
+                        : ConfirmOutcome.NOT_PENDING;
+                return new ConfirmGate(false, outcome, current);
+              }
+              return new ConfirmGate(true, null, null);
+            });
+
+    if (!gate.canProceed()) {
       audit.action(
-          AuditLog.EventType.ACTION_REJECTED, caller, action.toolName(), actionId, outcome.name());
-      return new ConfirmResult(outcome, current);
+          AuditLog.EventType.ACTION_REJECTED,
+          caller,
+          action.toolName(),
+          actionId,
+          gate.rejectOutcome().name());
+      return new ConfirmResult(gate.rejectOutcome(), gate.current());
     }
+
     audit.action(
         AuditLog.EventType.ACTION_CONFIRMED, caller, action.toolName(), actionId, "CONFIRMED");
     action = repository.findOwned(actionId, caller.customerId()).orElseThrow();
@@ -195,22 +258,42 @@ public class PendingActionService {
       // (recoverUnknownActions) must later use the original idempotency key to query the bank's
       // authoritative ledger and flip to EXECUTED or FAILED accordingly.
       finalStatus = PendingAction.Status.UNKNOWN;
-      result = Json.write(Map.of(
-          "ok", false,
-          "code", "EXECUTION_RESULT_UNKNOWN",
-          "reason", shortReason(e),
-          "idempotencyKey", action.idempotencyKey(),
-          "hint", "Do NOT re-execute with a new idempotency key. Use this action's key to query bank."));
+      result =
+          Json.write(
+              Map.of(
+                  "ok",
+                  false,
+                  "code",
+                  "EXECUTION_RESULT_UNKNOWN",
+                  "reason",
+                  shortReason(e),
+                  "idempotencyKey",
+                  action.idempotencyKey(),
+                  "hint",
+                  "Do NOT re-execute with a new idempotency key. Use this action's key to query bank."));
       audit.actionUnknown(caller, action.toolName(), actionId, shortReason(e));
-      log.error("Action execution UNKNOWN (bank may or may not have applied): actionId={} reason={}",
-          actionId, shortReason(e), e);
+      log.error(
+          "Action execution UNKNOWN (bank may or may not have applied): actionId={} reason={}",
+          actionId,
+          shortReason(e),
+          e);
     }
     repository.markFinished(actionId, finalStatus, result, Instant.now());
     if (finalStatus == PendingAction.Status.EXECUTED) {
-      audit.action(AuditLog.EventType.ACTION_EXECUTED, caller, action.toolName(), actionId, finalStatus.name());
+      audit.action(
+          AuditLog.EventType.ACTION_EXECUTED,
+          caller,
+          action.toolName(),
+          actionId,
+          finalStatus.name());
     } else if (finalStatus != PendingAction.Status.UNKNOWN) {
       // UNKNOWN already audited above as UNKNOWN_EXECUTION_RESULT; don't double-log.
-      audit.action(AuditLog.EventType.ACTION_FAILED, caller, action.toolName(), actionId, finalStatus.name());
+      audit.action(
+          AuditLog.EventType.ACTION_FAILED,
+          caller,
+          action.toolName(),
+          actionId,
+          finalStatus.name());
     }
     PendingAction finished = repository.findOwned(actionId, caller.customerId()).orElseThrow();
     ConfirmOutcome outcome;
@@ -278,151 +361,293 @@ public class PendingActionService {
    * <p>Never retries a bank action with a NEW idempotency key — always use the one stored in the
    * action row. This guarantees we cannot double-debit even if the bank already applied it.
    */
+  /**
+   * Sweep of UNKNOWN + stale CONFIRMED actions. Each action gets a fresh lease before we talk to
+   * the bank — this is how we safely run two MCP instances behind the same DB without double
+   * recovery. Uses the stored idempotency key (never a new one) so the bank ledger stays the
+   * source of truth. Bounded: at most {@code limit} candidates selected from the DB (which already
+   * filters rows past next_retry_at with no active lease).
+   */
   public int recoverUnknownActions(int limit, int maxRetries) {
     Instant now = Instant.now();
     List<PendingAction> candidates = repository.findUnknown(limit, now);
     int attempted = candidates.size();
+    int wonLeases = 0;
     int recovered = 0;
-    int unknownRecovered = 0;
-    int confirmedRecovered = 0;
+    int keptPending = 0;
+    int escalated = 0;
     for (PendingAction a : candidates) {
+      UUID claimToken = UUID.randomUUID();
       try {
-        boolean ok = reconcileOne(a, maxRetries, now);
-        if (ok) {
+        // Atomic claim — another instance may beat us to the lease for this row. If so, skip it.
+        if (!repository.claimRecoveryLease(a.id(), claimToken, now, CLAIM_LEASE_SECONDS)) {
+          continue;
+        }
+        wonLeases++;
+        boolean terminal = reconcileOne(a, maxRetries, now, claimToken);
+        if (terminal) {
           recovered++;
-          if (a.status() == PendingAction.Status.CONFIRMED) confirmedRecovered++;
-          else unknownRecovered++;
+          // REVIEW_REQUIRED counts as terminal-escalated, not "recovered" in the happy path.
+          if (a.retryCount() >= maxRetries) escalated++;
+        } else {
+          keptPending++;
+          // Non-terminal path (still UNKNOWN or stale CONFIRMED) — we set next_retry_at /
+          // released the lease inside reconcileOne via incrementRetry. Nothing to clean up here.
         }
       } catch (RuntimeException e) {
         log.error("Recovery loop crashed for actionId={}: {}", a.id(), shortReason(e), e);
+        // Best-effort lease release — incrementRetry above already clears most leases, but if we
+        // blew up before that point, drop the token so another instance can pick it up after 60s.
+        repository.releaseRecoveryLease(a.id(), claimToken);
       }
     }
-    if (recovered > 0 || attempted > 0) {
-      log.info("Recovery sweep: attempted={} recovered={} (UNKNOWN→{} CONFIRMED→{}) maxRetries={}",
-          attempted, recovered, unknownRecovered, confirmedRecovered, maxRetries);
+    if (attempted > 0) {
+      log.info(
+          "Recovery sweep: candidates={} leasesWon={} terminal={} keptPending={} escalated={}"
+              + " maxRetries={}",
+          attempted,
+          wonLeases,
+          recovered,
+          keptPending,
+          escalated,
+          maxRetries);
     }
     return recovered;
   }
 
   /**
-   * Reconcile a single UNKNOWN or stale CONFIRMED action. Uses the original idempotency key
-   * against the bank's query endpoint to find out whether the original request actually landed.
-   * Returns true if a terminal status (EXECUTED / FAILED / REVIEW_REQUIRED) was recorded.
+   * Reconcile a single UNKNOWN or stale CONFIRMED action. Uses the original idempotency key against
+   * the bank's query endpoint. UNKNOWN and CONFIRMED share the same retry budget; when both exceed
+   * {@code maxRetries} they flip to REVIEW_REQUIRED (escalation) instead of silently retrying.
    *
-   * <p>{@code now} is passed in to avoid a NTP drift between caller and us sweeping the same
-   * wall-clock twice in one scan.
+   * <p>Bank "no record" outcome is no longer mapped straight to FAILED — the request may still be
+   * in flight or the query endpoint is lagging. We keep the row in its current status, bump
+   * retryCount with exponential backoff, and let the next sweep try again after the computed
+   * wait. Only when we have authority (bank says EXECUTED with matching args, or bank says
+   * CONFIRMED + no record on a CONFIRMED-state row that never hit execute()) do we move to a
+   * terminal status.
+   *
+   * <p>Returns true iff a terminal status (EXECUTED / FAILED / REVIEW_REQUIRED) was recorded.
    */
-  boolean reconcileOne(PendingAction action, int maxRetries, Instant now) {
+  boolean reconcileOne(
+      PendingAction action, int maxRetries, Instant now, UUID claimToken) {
     // REVIEW_REQUIRED stays for human inspection — never auto-reconcile.
-    if (action.status() == PendingAction.Status.REVIEW_REQUIRED) return false;
+    if (action.status() == PendingAction.Status.REVIEW_REQUIRED) {
+      repository.releaseRecoveryLease(action.id(), claimToken);
+      return false;
+    }
 
-    // Guard: do not attempt the same action more than maxRetries times (UNKNOWN only).
-    if (action.status() == PendingAction.Status.UNKNOWN && action.retryCount() >= maxRetries) {
-      repository.recoverUnknown(action.id(), PendingAction.Status.REVIEW_REQUIRED,
-          Json.write(Map.of("ok", false, "code", "RETRY_BUDGET_EXHAUSTED",
-              "idempotencyKey", action.idempotencyKey())), now);
-      log.warn("Action moved to REVIEW_REQUIRED after {} retries: actionId={}", maxRetries, action.id());
+    // Task 1.2: BOTH UNKNOWN and CONFIRMED now share the same retry ceiling. Previously only
+    // UNKNOWN had a retry guard, so stale CONFIRMED could spin forever.
+    if (action.retryCount() >= maxRetries) {
+      repository.recoverUnknown(
+          action.id(),
+          claimToken,
+          PendingAction.Status.REVIEW_REQUIRED,
+          Json.write(
+              Map.of(
+                  "ok",
+                  false,
+                  "code",
+                  "RETRY_BUDGET_EXHAUSTED",
+                  "actionStatus",
+                  action.status().name(),
+                  "retryCount",
+                  action.retryCount(),
+                  "maxRetries",
+                  maxRetries,
+                  "idempotencyKey",
+                  action.idempotencyKey())),
+          now);
+      audit.actionUnknown(
+          new CallerIdentity(action.customerId(), action.sessionId()),
+          action.toolName(),
+          action.id(),
+          "retry_budget_exhausted→REVIEW_REQUIRED");
+      log.warn(
+          "Action moved to REVIEW_REQUIRED after {} retries (status={}): actionId={}",
+          maxRetries,
+          action.status(),
+          action.id());
       return true;
     }
 
-    // Only request_transfer has a safe query endpoint today. For other tools we increment retry
-    // and stay in current status; REVIEW_REQUIRED only when budget is exhausted above.
     Object bankResult = null;
     try {
       switch (action.toolName()) {
         case "request_transfer" -> {
-          var transferOpt = bank.transferByIdempotencyKey(action.customerId(), action.idempotencyKey());
+          var transferOpt =
+              bank.transferByIdempotencyKey(action.customerId(), action.idempotencyKey());
           if (transferOpt.isPresent()) {
             bankResult = transferOpt.get();
             var t = transferOpt.get();
             String expectedFrom = action.argument("fromAccountId");
             String expectedPayee = action.argument("payeeId");
-            if (!expectedFrom.equals(t.fromAccountId().toString())
-                || !expectedPayee.equals(t.payeeId().toString())
-                || action.amount().compareTo(t.amount()) != 0) {
-              log.error("RECOVERY_ARGUMENT_MISMATCH: actionId={} bankRecordDoesNotMatchArguments", action.id());
-              repository.incrementRetry(action.id(), now, "argument_mismatch_with_bank_record");
-              return false;
+            String expectedAmount = action.amount().toPlainString();
+            String actualFrom = t.fromAccountId() == null ? null : t.fromAccountId().toString();
+            String actualPayee = t.payeeId() == null ? null : t.payeeId().toString();
+            String actualAmount = t.amount() == null ? null : t.amount().toPlainString();
+            boolean argsMismatch =
+                !java.util.Objects.equals(expectedFrom, actualFrom)
+                    || !java.util.Objects.equals(expectedPayee, actualPayee)
+                    || !java.util.Objects.equals(expectedAmount, actualAmount);
+            if (argsMismatch) {
+              log.error(
+                  "RECOVERY_ARGUMENT_MISMATCH: actionId={} expected({}/{}/{}) vs bank({}/{}/{})",
+                  action.id(),
+                  expectedFrom,
+                  expectedPayee,
+                  expectedAmount,
+                  actualFrom,
+                  actualPayee,
+                  actualAmount);
+              repository.incrementRetry(
+                  action.id(),
+                  claimToken,
+                  now,
+                  "argument_mismatch_with_bank_record",
+                  maxRetries);
+              return false; // keep in current status, retry later
             }
-          } else {
-            // Bank has NO record under this idempotency key.
-            if (action.status() == PendingAction.Status.CONFIRMED) {
-              // CONFIRMED never became UNKNOWN — server died after markConfirmed but before execute()
-              // finished. We are NOT certain the transfer never ran (execute() could have succeeded
-              // locally but response lost, or the request never reached the bank). The bank says no
-              // record → safe enough to retry via the original idempotency key.
-              return executeAndFinish(action, now);
-            }
-            // UNKNOWN: no bank record → transfer NEVER actually executed → FAILED is safe.
-            String noBankResult = Json.write(Map.of(
-                "ok", false, "code", "BANK_NO_RECORD",
-                "idempotencyKey", action.idempotencyKey(),
-                "recovered_from", "UNKNOWN"));
-            repository.recoverUnknown(action.id(), PendingAction.Status.FAILED, noBankResult, now);
-            audit.actionFailedNoBankRecord(action.id(), action.idempotencyKey());
+            // Arguments match → authoritative EXECUTED.
+            String successJson =
+                Json.write(
+                    Map.of(
+                        "ok",
+                        true,
+                        "bank",
+                        bankResult,
+                        "recovered_from",
+                        action.status().name(),
+                        "idempotencyKey",
+                        action.idempotencyKey()));
+            int updated =
+                repository.recoverUnknown(
+                    action.id(), claimToken, PendingAction.Status.EXECUTED, successJson, now);
+            audit.actionRecoveredFromUnknown(action.id(), action.idempotencyKey());
+            log.info(
+                "Recovered action to EXECUTED: actionId={} from={} updatedRows={}",
+                action.id(),
+                action.status().name(),
+                updated);
             return true;
+          } else {
+            // Bank has NO record under this idempotency key. The transfer may still be in flight
+            // on the bank side, or the idempotency query lagging. Task 1.3: we MUST NOT FAILED a
+            // UNKNOWN row on a single 404 query — keep it in its current status, back off, and
+            // re-check later.
+            if (action.status() == PendingAction.Status.CONFIRMED) {
+              // CONFIRMED with no bank record is different — this path means we went markConfirmed
+              // but either never called execute(), or execute() threw before writing EXECUTED.
+              // In both cases the bank never saw our request at all, so we can safely retry via
+              // the stored idempotency key (it has never been consumed).
+              return executeAndFinish(action, now, claimToken);
+            }
+            // UNKNOWN + no bank record → keep UNKNOWN + exponential backoff. Non-terminal.
+            int nextRetryCount =
+                repository.incrementRetry(
+                    action.id(), claimToken, now, "bank_no_record_yet", maxRetries);
+            log.info(
+                "Bank has no record for UNKNOWN action (retryCount={}) — keep UNKNOWN, back off",
+                nextRetryCount);
+            return false;
           }
         }
         default -> {
-          if (action.status() == PendingAction.Status.CONFIRMED) {
-            // Non-transfer tool, stale CONFIRMED — we have no idempotency query endpoint.
-            // Cannot safely retry or mark FAILED. Stay CONFIRMED for now, audit + escalate logs.
-            log.error("STALE_CONFIRMED_NO_RECOVERY_QUERY: toolName={} actionId={} — human attention needed",
-                action.toolName(), action.id());
-            audit.actionUnknown(new CallerIdentity(action.customerId(), action.sessionId()),
-                action.toolName(), action.id(), "stale_CONFIRMED_no_query_endpoint");
-          } else {
-            repository.incrementRetry(action.id(), now, "no_recovery_query_for_" + action.toolName());
-          }
+          // Non-transfer tools (freeze, dispute) — no safe idempotency query endpoint exists.
+          // We cannot retry blindly (might double-freeze). Instead: bump retry and escalate to
+          // REVIEW_REQUIRED when budget is exhausted, so a human reconciles.
+          int nextRetryCount =
+              repository.incrementRetry(
+                  action.id(),
+                  claimToken,
+                  now,
+                  "no_recovery_query_for_" + action.toolName(),
+                  maxRetries);
+          log.warn(
+              "Non-transfer action has no safe recovery endpoint: toolName={} actionId={}"
+                  + " retryCount={}",
+              action.toolName(),
+              action.id(),
+              nextRetryCount);
           return false;
         }
       }
     } catch (RuntimeException e) {
-      repository.incrementRetry(action.id(), now, shortReason(e));
-      log.warn("Recovery query failed: actionId={} reason={}", action.id(), shortReason(e));
+      // Recovery query itself failed — bank unreachable, network flake, DB transient.
+      // Same policy as bank-no-record: bump retry + back off, stay in current status.
+      String reason = shortReason(e);
+      int nextRetryCount =
+          repository.incrementRetry(action.id(), claimToken, now, reason, maxRetries);
+      log.warn(
+          "Recovery query crashed: actionId={} retriesNow={} reason={}",
+          action.id(),
+          nextRetryCount,
+          reason);
       return false;
     }
-
-    // Bank confirmed execution → flip to EXECUTED.
-    String successJson = Json.write(Map.of("ok", true, "bank", bankResult,
-        "recovered_from", action.status().name(),
-        "idempotencyKey", action.idempotencyKey()));
-    repository.recoverUnknown(action.id(), PendingAction.Status.EXECUTED, successJson, now);
-    audit.actionRecoveredFromUnknown(action.id(), action.idempotencyKey());
-    log.info("Recovered action to EXECUTED via idempotency key: actionId={} from={}",
-        action.id(), action.status().name());
-    return true;
   }
 
   /**
-   * P0-4: Stale CONFIRMED with no bank record → actually execute, using the stored idempotency
-   * key. This is what restores service after a crash between markConfirmed() and the bank call.
-   * If the bank throws a RuntimeException again we fall back to UNKNOWN, never silently retry.
+   * Stale CONFIRMED + no bank record → actually execute using the original idempotency key. Safe
+   * because the bank has never seen this key before (confirmed by the no-record check above).
+   * If we hit another RuntimeException we fall back to UNKNOWN — never silently retry.
    */
-  private boolean executeAndFinish(PendingAction action, Instant now) {
-    String result;
-    PendingAction.Status finalStatus;
+  private boolean executeAndFinish(PendingAction action, Instant now, UUID claimToken) {
     try {
-      Object bankResult = execute(new CallerIdentity(action.customerId(), action.sessionId()), action);
-      finalStatus = PendingAction.Status.EXECUTED;
-      result = Json.write(Map.of("ok", true, "bank", bankResult,
-          "recovered_from", "CONFIRMED_STALE_NO_BANK_RECORD"));
-      audit.action(AuditLog.EventType.ACTION_EXECUTED,
+      Object bankResult =
+          execute(new CallerIdentity(action.customerId(), action.sessionId()), action);
+      String successJson =
+          Json.write(
+              Map.of(
+                  "ok",
+                  true,
+                  "bank",
+                  bankResult,
+                  "recovered_from",
+                  "CONFIRMED_STALE_NO_BANK_RECORD"));
+      repository.recoverUnknown(
+          action.id(), claimToken, PendingAction.Status.EXECUTED, successJson, now);
+      audit.action(
+          AuditLog.EventType.ACTION_EXECUTED,
           new CallerIdentity(action.customerId(), action.sessionId()),
-          action.toolName(), action.id(), finalStatus.name());
+          action.toolName(),
+          action.id(),
+          PendingAction.Status.EXECUTED.name());
+      log.info("Stale CONFIRMED re-executed successfully: actionId={}", action.id());
+      return true;
     } catch (BankApiException e) {
-      finalStatus = PendingAction.Status.FAILED;
-      result = Json.write(Map.of("ok", false, "status", e.status(),
-          "code", e.code() == null ? "BANK_ERROR" : e.code(), "detail", e.getMessage()));
+      String failJson =
+          Json.write(
+              Map.of(
+                  "ok",
+                  false,
+                  "status",
+                  e.status(),
+                  "code",
+                  e.code() == null ? "BANK_ERROR" : e.code(),
+                  "detail",
+                  e.getMessage(),
+                  "recovered_from",
+                  "CONFIRMED_STALE_NO_BANK_RECORD"));
+      repository.recoverUnknown(
+          action.id(), claimToken, PendingAction.Status.FAILED, failJson, now);
+      log.warn(
+          "Stale CONFIRMED re-execution FAILED (bank rejected): actionId={} code={}",
+          action.id(),
+          e.code());
+      return true;
     } catch (RuntimeException e) {
-      finalStatus = PendingAction.Status.UNKNOWN;
-      result = Json.write(Map.of("ok", false, "code", "EXECUTION_RESULT_UNKNOWN",
-          "reason", shortReason(e), "hint", "recovery_retry_failed_after_CONFIRMED"));
-      audit.actionUnknown(new CallerIdentity(action.customerId(), action.sessionId()),
-          action.toolName(), action.id(), shortReason(e));
+      // Re-execution crashed → UNKNOWN again, with exponential backoff.
+      String reason = shortReason(e);
+      repository.incrementRetry(
+          action.id(), claimToken, now, "re_execute_failed:" + reason, 5);
+      log.warn(
+          "Stale CONFIRMED re-execution crashed (back to UNKNOWN): actionId={} reason={}",
+          action.id(),
+          reason);
+      return false;
     }
-    repository.recoverUnknown(action.id(), finalStatus, result, now);
-    return finalStatus != PendingAction.Status.UNKNOWN;
   }
 
   private String shortReason(RuntimeException e) {

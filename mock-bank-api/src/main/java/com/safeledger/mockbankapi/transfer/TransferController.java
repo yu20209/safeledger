@@ -77,14 +77,14 @@ public class TransferController {
 
   /**
    * H12 recovery: query an existing transfer by its idempotency key. Returns 200 with the bank's
-   * authoritative transfer record if the key is known, 404 otherwise. The MCP server must use
-   * this endpoint to reconcile UNKNOWN actions — NEVER retry with a new idempotency key.
+   * authoritative transfer record if the key is known, 404 otherwise. The MCP server must use this
+   * endpoint to reconcile UNKNOWN actions — NEVER retry with a new idempotency key.
    */
   @GetMapping("/transfers/by-idempotency/{key}")
   public ResponseEntity<TransferResponse> findByIdempotencyKey(
-      @RequestHeader(Headers.CUSTOMER_ID) UUID caller,
-      @PathVariable("key") String idempotencyKey) {
-    return transferService.findByIdempotencyKey(caller, idempotencyKey)
+      @RequestHeader(Headers.CUSTOMER_ID) UUID caller, @PathVariable("key") String idempotencyKey) {
+    return transferService
+        .findByIdempotencyKey(caller, idempotencyKey)
         .map(t -> ResponseEntity.ok(TransferResponse.from(t)))
         .orElse(ResponseEntity.notFound().build());
   }

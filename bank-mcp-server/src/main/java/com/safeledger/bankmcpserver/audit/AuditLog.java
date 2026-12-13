@@ -77,19 +77,34 @@ public class AuditLog {
   }
 
   public void actionUnknown(CallerIdentity caller, String tool, UUID actionId, String reason) {
-    insert(EventType.UNKNOWN_EXECUTION_RESULT, caller, tool, actionId, null, "UNKNOWN", reason, null);
+    insert(
+        EventType.UNKNOWN_EXECUTION_RESULT, caller, tool, actionId, null, "UNKNOWN", reason, null);
     countAction(EventType.UNKNOWN_EXECUTION_RESULT, tool);
   }
 
   public void actionRecoveredFromUnknown(UUID actionId, String idempotencyKey) {
-    insert(EventType.UNKNOWN_RECOVERED, null, null, actionId, null, "EXECUTED_FROM_UNKNOWN",
-        "recovered via idempotencyKey=" + maskKey(idempotencyKey), null);
+    insert(
+        EventType.UNKNOWN_RECOVERED,
+        null,
+        null,
+        actionId,
+        null,
+        "EXECUTED_FROM_UNKNOWN",
+        "recovered via idempotencyKey=" + maskKey(idempotencyKey),
+        null);
     countAction(EventType.UNKNOWN_RECOVERED, null);
   }
 
   public void actionFailedNoBankRecord(UUID actionId, String idempotencyKey) {
-    insert(EventType.UNKNOWN_FAILED_NO_BANK_RECORD, null, null, actionId, null, "FAILED_FROM_UNKNOWN",
-        "no bank record under idempotencyKey=" + maskKey(idempotencyKey), null);
+    insert(
+        EventType.UNKNOWN_FAILED_NO_BANK_RECORD,
+        null,
+        null,
+        actionId,
+        null,
+        "FAILED_FROM_UNKNOWN",
+        "no bank record under idempotencyKey=" + maskKey(idempotencyKey),
+        null);
     countAction(EventType.UNKNOWN_FAILED_NO_BANK_RECORD, null);
   }
 

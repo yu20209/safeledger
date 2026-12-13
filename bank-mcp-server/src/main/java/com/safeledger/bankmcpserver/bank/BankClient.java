@@ -127,11 +127,13 @@ public class BankClient {
   /**
    * H12 recovery: authoritative lookup of a transfer by its stored idempotency key. Returns empty
    * if the bank has no record under that key (meaning a failed/never-run transfer, not "unknown").
-   * Callers must NEVER retry with a new idempotency key after an UNKNOWN state — this method is
-   * the only safe recovery path.
+   * Callers must NEVER retry with a new idempotency key after an UNKNOWN state — this method is the
+   * only safe recovery path.
    */
-  public Optional<BankModels.Transfer> transferByIdempotencyKey(UUID customerId, String idempotencyKey) {
-    return getOptional(customerId, "/transfers/by-idempotency/{key}", BankModels.Transfer.class, idempotencyKey);
+  public Optional<BankModels.Transfer> transferByIdempotencyKey(
+      UUID customerId, String idempotencyKey) {
+    return getOptional(
+        customerId, "/transfers/by-idempotency/{key}", BankModels.Transfer.class, idempotencyKey);
   }
 
   /** Same as {@code get} but returns {@code Optional.empty()} on 404 instead of throwing. */

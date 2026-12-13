@@ -6,10 +6,10 @@ import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
 /**
- * Periodically reconciles UNKNOWN actions against the bank's authoritative ledger using the
- * stored idempotency key. Safe to run on every MCP instance — each invocation reads its own
- * snapshot, and the UPDATE inside reconcileOne() is guarded by a conditional WHERE status='UNKNOWN',
- * so two instances racing on the same action cannot both win (only one flips the row).
+ * Periodically reconciles UNKNOWN actions against the bank's authoritative ledger using the stored
+ * idempotency key. Safe to run on every MCP instance — each invocation reads its own snapshot, and
+ * the UPDATE inside reconcileOne() is guarded by a conditional WHERE status='UNKNOWN', so two
+ * instances racing on the same action cannot both win (only one flips the row).
  */
 @Component
 public class ActionRecoveryJob {
@@ -30,8 +30,8 @@ public class ActionRecoveryJob {
 
   /**
    * Runs every 30s by default (configured via safeledger.actions.recovery-interval). Runs more
-   * often than the expiry sweep because UNKNOWN state is time-sensitive — the bank may have
-   * applied the transfer and we need to confirm quickly so the customer isn't left hanging.
+   * often than the expiry sweep because UNKNOWN state is time-sensitive — the bank may have applied
+   * the transfer and we need to confirm quickly so the customer isn't left hanging.
    */
   @Scheduled(fixedDelayString = "${safeledger.actions.recovery-interval:30000}")
   public void sweep() {

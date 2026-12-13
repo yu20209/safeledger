@@ -31,8 +31,7 @@ public class ChatModelCheck {
     }
     if ("deepseek".equals(provider)
         && !StringUtils.hasText(environment.getProperty(DEEPSEEK_KEY))) {
-      throw new IllegalStateException(
-          "DeepSeek is selected but DEEPSEEK_API_KEY is not set.");
+      throw new IllegalStateException("DeepSeek is selected but DEEPSEEK_API_KEY is not set.");
     }
   }
 }

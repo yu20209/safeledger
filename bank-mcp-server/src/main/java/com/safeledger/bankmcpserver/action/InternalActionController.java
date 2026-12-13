@@ -4,10 +4,13 @@ import com.safeledger.bankmcpserver.common.Json;
 import com.safeledger.bankmcpserver.config.SafeLedgerProperties;
 import com.safeledger.bankmcpserver.identity.CallerIdentity;
 import com.safeledger.bankmcpserver.identity.IdentityFilter;
+import java.security.MessageDigest;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -24,6 +27,9 @@ import org.springframework.web.bind.annotation.RestController;
  */
 @RestController
 public class InternalActionController {
+
+  private static final Logger log =
+      LoggerFactory.getLogger(InternalActionController.class);
 
   /**
    * {@code summary} is built by the server from stored values only. {@code payeeNote} is the note
@@ -76,16 +82,18 @@ public class InternalActionController {
       case EXECUTED, FAILED -> ResponseEntity.ok(ActionView.from(result.action()));
       case UNKNOWN ->
           ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
-              .body(new Problem(
-                  "EXECUTION_RESULT_UNKNOWN",
-                  "Bank request may have been applied; automated recovery is in progress",
-                  result.action().status()));
+              .body(
+                  new Problem(
+                      "EXECUTION_RESULT_UNKNOWN",
+                      "Bank request may have been applied; automated recovery is in progress",
+                      result.action().status()));
       case REVIEW_REQUIRED ->
           ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
-              .body(new Problem(
-                  "REVIEW_REQUIRED",
-                  "Automated recovery exhausted its retry budget; human reconciliation needed",
-                  result.action().status()));
+              .body(
+                  new Problem(
+                      "REVIEW_REQUIRED",
+                      "Automated recovery exhausted its retry budget; human reconciliation needed",
+                      result.action().status()));
       case NOT_FOUND ->
           ResponseEntity.status(HttpStatus.NOT_FOUND)
               .body(new Problem("NOT_FOUND", "Action not found", null));
@@ -140,12 +148,12 @@ public class InternalActionController {
   }
 
   /**
-   * Manually trigger one sweep of UNKNOWN action recovery. Used for testing and for operators
-   * who want to force-reconcile before the next scheduled run. Protected by the internal role —
-   * not every customer who has a valid HMAC identity can trigger a global financial-recovery
-   * sweep; callers must present the {@code X-SafeLedger-Role: internal} header set by
-   * bank-mcp-server's own scheduled job or by an operator tool. The header is checked against a
-   * server-side {@code safeledger.internal-role-secret} property to prevent spoofing.
+   * Manually trigger one sweep of UNKNOWN action recovery. Used for testing and for operators who
+   * want to force-reconcile before the next scheduled run. Protected by the internal role — not
+   * every customer who has a valid HMAC identity can trigger a global financial-recovery sweep;
+   * callers must present the {@code X-SafeLedger-Role: internal} header set by bank-mcp-server's
+   * own scheduled job or by an operator tool. The header is checked against a server-side {@code
+   * safeledger.internal-role-secret} property to prevent spoofing.
    */
   @PostMapping("/internal/actions/recover")
   public ResponseEntity<?> recover(
@@ -154,19 +162,39 @@ public class InternalActionController {
       @RequestHeader(value = "X-SafeLedger-Role-Secret", required = false) String roleSecret,
       @RequestBody(required = false) Map<String, Object> body) {
 
-    // P0-3: role gate. Scheduled jobs run without these headers (trusted execution path above);
-    // external callers must carry the internal role + matching secret.
+    // Task 1.1: role gate —— DEFAULT-DENY. Manual recovery is an operator-only capability.
+    // The scheduled ActionRecoveryJob calls PendingActionService directly (no HTTP path).
+    // Anything coming through this HTTP endpoint must carry:
+    //   X-SafeLedger-Role: internal
+    //   X-SafeLedger-Role-Secret: <server-configured value>
+    // Neither null, nor blank, nor mismatched → 403. Constant-time comparison to defeat timing.
     String expected = properties.internalRoleSecret();
-    if (expected != null && !expected.isBlank()) {
-      boolean isInternal = "internal".equals(roleHeader) && expected.equals(roleSecret);
-      // The local scheduled ActionRecoveryJob does not go through this HTTP endpoint — this one
-      // is purely for external (operator / CI) triggers — so only the role path is valid here.
-      if (!isInternal) {
-        return ResponseEntity.status(HttpStatus.FORBIDDEN)
-            .body(new Problem("FORBIDDEN",
-                "Manual recovery requires the 'internal' role with a matching secret", null));
-      }
+    boolean configured = expected != null && !expected.isBlank();
+    boolean roleOk = "internal".equals(roleHeader);
+    boolean secretOk =
+        roleSecret != null
+            && configured
+            && MessageDigest.isEqual(
+                expected.getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                roleSecret.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+
+    if (!roleOk || !secretOk) {
+      log.warn(
+          "Manual recovery DENIED: customer={} session={} roleHeader={} secretConfigured={}",
+          caller.customerId(),
+          caller.sessionId(),
+          roleHeader,
+          configured);
+      return ResponseEntity.status(HttpStatus.FORBIDDEN)
+          .body(
+              new Problem(
+                  "FORBIDDEN",
+                  "Manual recovery requires role=internal with matching server-configured secret",
+                  null));
     }
+    // At this point the caller has proven they know the operator-role secret.
+    // The scheduled job (ActionRecoveryJob) bypasses this endpoint entirely — this HTTP path
+    // exists only for operator tools and CI regression scripts.
 
     int limit = 20;
     int maxRetries = 5;
@@ -177,7 +205,15 @@ public class InternalActionController {
       if (r instanceof Number n) maxRetries = Math.min(Math.max(n.intValue(), 1), 20);
     }
     int recovered = service.recoverUnknownActions(limit, maxRetries);
-    return ResponseEntity.ok(Map.of("recovered", recovered, "limit", limit, "maxRetries", maxRetries,
-        "callerCustomer", caller.customerId()));
+    return ResponseEntity.ok(
+        Map.of(
+            "recovered",
+            recovered,
+            "limit",
+            limit,
+            "maxRetries",
+            maxRetries,
+            "callerCustomer",
+            caller.customerId()));
   }
 }

@@ -143,39 +143,100 @@ public class PendingActionRepository {
         Timestamp.from(now));
   }
 
-  /** UNKNOWN actions eligible for reconciliation, bounded by limit so one sweep never scans
-   *  the entire table. REVIEW_REQUIRED is intentionally excluded — those need a human.
-   *  CONFIRMED + older than 5 minutes is also pulled in for "server died mid-execution" recovery. */
+  /**
+   * UNKNOWN + stale CONFIRMED rows that are both: (a) past their next_retry_at backoff window,
+   * and (b) not currently claimed by another recovery instance. REVIEW_REQUIRED is intentionally
+   * excluded — those need a human. Bounded by limit; one sweep cannot scan the whole table.
+   *
+   * <p>The claim lease itself lives in claimRecoveryLease() — this SELECT only rows whose
+   * lease is either null or expired so the next UPDATE cannot races with another instance.
+   */
   public List<PendingAction> findUnknown(int limit, Instant now) {
     return jdbc.query(
         "select * from pending_action"
-            + " where status = 'UNKNOWN'"
-            + "   or (status = 'CONFIRMED' and confirmed_at < ? and executed_at is null)"
-            + " order by updated_at asc nulls last, created_at asc"
+            + " where (status = 'UNKNOWN'"
+            + "          or (status = 'CONFIRMED' and confirmed_at < ? and executed_at is null))"
+            + "   and (next_retry_at is null or next_retry_at <= ?)"
+            + "   and (recovery_claim is null or recovery_claim_expires_at < ?)"
+            + " order by coalesce(next_retry_at, updated_at, created_at) asc"
             + " limit ?",
         MAPPER,
-        Timestamp.from(now.minusSeconds(300L)),
+        Timestamp.from(now.minusSeconds(300L)), // CONFIRMED grace period
+        Timestamp.from(now),
+        Timestamp.from(now),
         limit);
   }
 
-  /** Flip an UNKNOWN action to EXECUTED / FAILED / REVIEW_REQUIRED, guarded by status. */
-  public int recoverUnknown(UUID id, PendingAction.Status newStatus, String resultJson, Instant now) {
+  /**
+   * Atomic lease claim — conditional UPDATE only succeeds when recovery_claim IS NULL or
+   * recovery_claim_expires_at < now, giving us a "rent" on the row. The lease lasts
+   * {@code leaseSeconds} after which another instance (or the same instance on a crash-restart)
+   * can re-claim it. Returns true if this call won the lease.
+   */
+  public boolean claimRecoveryLease(UUID id, UUID claimToken, Instant now, long leaseSeconds) {
     return jdbc.update(
-        "update pending_action set status = ?, result = ?::jsonb, executed_at = ?"
-            + " where id = ? and status in ('UNKNOWN', 'CONFIRMED')",
+            "update pending_action set recovery_claim = ?, recovery_claim_expires_at = ?"
+                + " where id = ?"
+                + "   and (recovery_claim is null or recovery_claim_expires_at < ?)",
+            claimToken,
+            Timestamp.from(now.plusSeconds(leaseSeconds)),
+            id,
+            Timestamp.from(now))
+        == 1;
+  }
+
+  /** Release the lease after reconcile completes (success or terminal failure). */
+  public void releaseRecoveryLease(UUID id, UUID claimToken) {
+    jdbc.update(
+        "update pending_action set recovery_claim = null, recovery_claim_expires_at = null"
+            + " where id = ? and recovery_claim = ?",
+        id,
+        claimToken);
+  }
+
+  /** Flip to a terminal status, guarded by lease ownership so stale claims cannot overwrite. */
+  public int recoverUnknown(
+      UUID id, UUID claimToken, PendingAction.Status newStatus, String resultJson, Instant now) {
+    return jdbc.update(
+        "update pending_action set status = ?, result = ?::jsonb, executed_at = ?,"
+            + " recovery_claim = null, recovery_claim_expires_at = null, updated_at = ?"
+            + " where id = ?"
+            + "   and (recovery_claim = ? or recovery_claim is null)"
+            + "   and status in ('UNKNOWN', 'CONFIRMED')",
         newStatus.name(),
         resultJson,
         Timestamp.from(now),
-        id);
+        Timestamp.from(now),
+        id,
+        claimToken);
   }
 
-  public int incrementRetry(UUID id, Instant now, String lastReason) {
-    return jdbc.update(
-        "update pending_action set retry_count = retry_count + 1, last_unknown_reason = ?, updated_at = ?"
-            + " where id = ? and status = 'UNKNOWN'",
+  /**
+   * Increment retry AND apply exponential backoff for the next sweep. Returns the new retryCount
+   * so callers can decide whether to move to REVIEW_REQUIRED. Schedule: 30s, 60s, 120s, 240s,
+   * 480s, 960s, ... capped at 24h and at {@code maxRetries} where callers should escalate.
+   * Uses base-2 exponential: 30 * 2^n seconds, which converges to a daily cadence after ~13 tries.
+   */
+  public int incrementRetry(UUID id, UUID claimToken, Instant now, String lastReason, int maxRetries) {
+    // Read current retry count first (needed to compute next_retry_at before the UPDATE).
+    Integer current =
+        jdbc.queryForObject(
+            "select retry_count from pending_action where id = ?", Integer.class, id);
+    int nextRetry = (current == null ? 0 : current) + 1;
+    long delaySec = Math.min(30L * (1L << Math.min(nextRetry - 1, 12)), 86400L); // cap 24h
+    Instant nextRetryAt = now.plusSeconds(delaySec);
+    jdbc.update(
+        "update pending_action set retry_count = ?, last_unknown_reason = ?,"
+            + " next_retry_at = ?, updated_at = ?,"
+            + " recovery_claim = null, recovery_claim_expires_at = null"
+            + " where id = ? and recovery_claim = ? and status in ('UNKNOWN', 'CONFIRMED')",
+        nextRetry,
         lastReason,
+        Timestamp.from(nextRetryAt),
         Timestamp.from(now),
-        id);
+        id,
+        claimToken);
+    return nextRetry;
   }
 
   /** Open actions, leaving out the session's transfers, which a new transfer will supersede. */
@@ -229,7 +290,10 @@ public class PendingActionRepository {
         instant(rs, "executed_at"),
         rs.getString("result"),
         rs.getInt("retry_count"),
-        rs.getString("last_unknown_reason"));
+        rs.getString("last_unknown_reason"),
+        instant(rs, "next_retry_at"),
+        rs.getObject("recovery_claim", UUID.class),
+        instant(rs, "recovery_claim_expires_at"));
   }
 
   private static Instant instant(ResultSet rs, String column) throws SQLException {
