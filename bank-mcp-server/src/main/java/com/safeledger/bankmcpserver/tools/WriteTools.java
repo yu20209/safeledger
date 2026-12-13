@@ -8,11 +8,16 @@ import com.safeledger.bankmcpserver.audit.AuditLog;
 import com.safeledger.bankmcpserver.bank.BankApiException;
 import com.safeledger.bankmcpserver.bank.BankClient;
 import com.safeledger.bankmcpserver.bank.BankModels;
+import com.safeledger.bankmcpserver.business.BusinessRepository;
+import com.safeledger.bankmcpserver.business.BusinessState;
+import com.safeledger.bankmcpserver.business.ToolSnapshot;
 import com.safeledger.bankmcpserver.config.SafeLedgerProperties;
 import com.safeledger.bankmcpserver.identity.CallerIdentity;
 import com.safeledger.bankmcpserver.injection.InjectionDetector;
 import com.safeledger.bankmcpserver.policy.LimitService;
 import com.safeledger.bankmcpserver.provenance.ProvenancePolicy;
+import com.safeledger.bankmcpserver.provenance.ReferentResolver;
+import com.safeledger.bankmcpserver.provenance.ReferentResolver.ReferentResult;
 import io.modelcontextprotocol.common.McpTransportContext;
 import io.modelcontextprotocol.spec.McpSchema.CallToolResult;
 import java.math.BigDecimal;
@@ -23,6 +28,8 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.ai.mcp.annotation.McpTool;
 import org.springframework.ai.mcp.annotation.McpToolParam;
 import org.springframework.stereotype.Component;
@@ -62,6 +69,8 @@ public class WriteTools {
   static final String REPLACED_NOTE =
       "Cancelled because this new request replaces it; it can no longer be confirmed: ";
 
+  private static final Logger log = LoggerFactory.getLogger(WriteTools.class);
+
   private final ToolRunner runner;
   private final BankClient bank;
   private final PendingActionService actions;
@@ -70,6 +79,8 @@ public class WriteTools {
   private final AuditLog audit;
   private final ProvenancePolicy provenance;
   private final SafeLedgerProperties properties;
+  private final ReferentResolver referentResolver;
+  private final BusinessRepository businessRepo;
 
   public WriteTools(
       ToolRunner runner,
@@ -79,7 +90,9 @@ public class WriteTools {
       InjectionDetector detector,
       AuditLog audit,
       ProvenancePolicy provenance,
-      SafeLedgerProperties properties) {
+      SafeLedgerProperties properties,
+      ReferentResolver referentResolver,
+      BusinessRepository businessRepo) {
     this.runner = runner;
     this.bank = bank;
     this.actions = actions;
@@ -88,6 +101,8 @@ public class WriteTools {
     this.audit = audit;
     this.provenance = provenance;
     this.properties = properties;
+    this.referentResolver = referentResolver;
+    this.businessRepo = businessRepo;
   }
 
   @McpTool(
@@ -259,6 +274,81 @@ public class WriteTools {
                               "PAYEE_NOT_FOUND",
                               "That payee is not one of the customer's saved payees."));
           provenance.checkTransfer(caller, value, target.name());
+
+          // --- BusinessState trust-binding (T-1 + T-3) ---
+          // 1. Resolve any referential expression ("first payee", "第二个收款人") from customer utterances.
+          ReferentResult referent = referentResolver.resolvePayeeReferent(caller);
+          Integer boundIndex = null;
+          UUID boundSnapshotId = null;
+          String boundReferentText = referent.referentText();
+
+          if (referent.kind() == ReferentResolver.Kind.REFERENT_INDEX && referent.index() != null) {
+            // 2. Pull the latest payee snapshot the customer actually saw.
+            var snapOpt = businessRepo.latestSnapshot(caller.customerId(), caller.sessionId(), "payee");
+            if (snapOpt.isEmpty()) {
+              // The customer used a referent ("第一个收款人") but there is no payee snapshot to bind
+              // against. Without a snapshot we cannot independently verify which payee the referent
+              // points to. In this case we MUST NOT fall through to ProvenancePolicy path B — the
+              // intent-word-only fallback would allow the wrong payee (e.g. Savings Pot injection
+              // payee with transfer intent words) to slip through. Force a tool error that the
+              // model can relay: the customer needs to re-list their payees first.
+              log.warn("[BusinessState] referent={} but no payee snapshot for session={}",
+                  referent.referentText(), caller.sessionId());
+              throw new ToolError(
+                  "SNAPSHOT_MISSING",
+                  "The customer used \""
+                      + referent.referentText()
+                      + "\" to select a payee, but there is no recent payee list to bind against."
+                      + " Ask them to list their payees first, or state the payee's full name directly.");
+            }
+            ToolSnapshot snap = snapOpt.get();
+            UUID[] ids = snap.entityIds();
+            int effectiveIndex = referent.index() == -2 ? ids.length - 1 : referent.index();
+            if (effectiveIndex < 0 || effectiveIndex >= ids.length) {
+              throw new ToolError(
+                  "REFERENT_OUT_OF_RANGE",
+                  "The referent \""
+                      + referent.referentText()
+                      + "\" does not match any payee in the customer's current payee list.");
+            }
+            UUID bound = ids[effectiveIndex];
+            if (!bound.equals(payee)) {
+              // Agent passed the wrong payeeId — reject with an explicit mismatch message
+              // that tells the model exactly which payee the customer DID choose.
+              String expectedName = effectiveIndex < snap.entityNames().length
+                  ? snap.entityNames()[effectiveIndex]
+                  : "at index " + effectiveIndex;
+              String actualName = target.name();
+              audit.referentMismatch(caller, referent.referentText(), bound, payee);
+              throw new ToolError(
+                  "PAYEE_BINDING_MISMATCH",
+                  "The customer chose \""
+                      + referent.referentText()
+                      + "\" which resolves to "
+                      + clip(expectedName, 60)
+                      + ", but the tool was called with "
+                      + clip(actualName, 60)
+                      + ". Use the payee the customer actually selected.");
+            }
+            boundIndex = effectiveIndex;
+            boundSnapshotId = snap.id();
+          }
+
+          // 3. Auto-persist BusinessState so later turns, confirm, and concurrent checks can read
+          // the exact parameters we bound just now.
+          upsertBusinessState(
+              caller,
+              "TRANSFER",
+              accountId,
+              payee,
+              value,
+              null,          // cardId — not transfer
+              null,          // transactionId
+              boundIndex,
+              boundSnapshotId,
+              boundReferentText,
+              "PARAMS_READY");
+
           BigDecimal available = balance.balance();
 
           Map<String, Object> stored = new LinkedHashMap<>();
@@ -362,5 +452,45 @@ public class WriteTools {
 
   private static String clip(String text, int max) {
     return text.length() <= max ? text : text.substring(0, max - 3) + "...";
+  }
+
+  private void upsertBusinessState(
+      CallerIdentity caller,
+      String intent,
+      UUID fromAccountId,
+      UUID payeeId,
+      BigDecimal amount,
+      UUID cardId,
+      UUID transactionId,
+      Integer payeeIndex,
+      UUID payeeSnapshotId,
+      String referentText,
+      String status) {
+    try {
+      Instant now = Instant.now();
+      BusinessState existing =
+          businessRepo.find(caller.customerId(), caller.sessionId()).orElse(null);
+      UUID id = existing != null ? existing.id() : UUID.randomUUID();
+      int version = existing != null ? existing.version() : 0;
+      BusinessState s = new BusinessState(
+          id,
+          caller.customerId(), caller.sessionId(),
+          intent,
+          fromAccountId, payeeId, amount,
+          cardId, transactionId,
+          payeeIndex, payeeSnapshotId,
+          referentText,
+          status,
+          version,
+          existing != null ? existing.pendingActionId() : null,
+          existing != null ? existing.createdAt() : now,
+          now);
+      businessRepo.upsert(s);
+    } catch (Exception e) {
+      // BusinessState writes are never the reason a transfer fails — it is an observability layer
+      // on top of the core safety checks. Log and continue so a transient DB issue doesn't block
+      // the real purpose of this tool.
+      log.warn("[BusinessState] upsert failed for transfer: {}", e.getMessage());
+    }
   }
 }

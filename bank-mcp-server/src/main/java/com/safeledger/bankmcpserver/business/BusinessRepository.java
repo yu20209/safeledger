@@ -19,8 +19,18 @@ public class BusinessRepository {
   private static final RowMapper<ToolSnapshot> SNAPSHOT_MAPPER = (rs, row) -> {
     java.sql.Array idsArr = rs.getArray("entity_ids");
     java.sql.Array namesArr = rs.getArray("entity_names");
-    String[] idsRaw = idsArr == null ? new String[0] : (String[]) idsArr.getArray();
+    // PG JDBC returns uuid[] already as UUID[]; text[] as String[].
+    Object idsRaw = idsArr == null ? new UUID[0] : idsArr.getArray();
     String[] namesRaw = namesArr == null ? new String[0] : (String[]) namesArr.getArray();
+    UUID[] ids;
+    if (idsRaw instanceof UUID[]) {
+      ids = (UUID[]) idsRaw;
+    } else if (idsRaw instanceof Object[] arr) {
+      ids = new UUID[arr.length];
+      for (int i = 0; i < arr.length; i++) ids[i] = (UUID) arr[i];
+    } else {
+      ids = new UUID[0];
+    }
     return new ToolSnapshot(
         rs.getObject("id", UUID.class),
         rs.getObject("customer_id", UUID.class),
@@ -28,7 +38,7 @@ public class BusinessRepository {
         rs.getString("tool_name"),
         Json.read(rs.getString("result_json"), Map.class),
         rs.getString("entity_key"),
-        parseUuids(idsRaw),
+        ids,
         namesRaw,
         rs.getTimestamp("created_at").toInstant());
   };

@@ -35,7 +35,8 @@ public class AuditLog {
     ACTION_EXPIRED,
     ACTION_SUPERSEDED,
     ACTION_REJECTED,
-    INJECTION_FLAGGED
+    INJECTION_FLAGGED,
+    REFERENT_MISMATCH
   }
 
   private final JdbcTemplate jdbc;
@@ -97,6 +98,20 @@ public class AuditLog {
     meters.counter("safeledger.identity.rejected").increment();
     insert(
         EventType.IDENTITY_REJECTED, null, null, null, null, "REJECTED", reason + " " + path, null);
+  }
+
+  public void referentMismatch(
+      CallerIdentity caller, String referent, UUID expectedPayeeId, UUID actualPayeeId) {
+    meters.counter("safeledger.referent.mismatch").increment();
+    insert(
+        EventType.REFERENT_MISMATCH,
+        caller,
+        "request_transfer",
+        null,
+        null,
+        "BINDING_MISMATCH",
+        "referent=" + referent + " expected=" + expectedPayeeId + " actual=" + actualPayeeId,
+        null);
   }
 
   /** Arguments as stored: long digit runs redacted, free text truncated. */
