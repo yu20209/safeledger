@@ -1,0 +1,37 @@
+# Build output
+target/
+*.class
+*.jar
+!.mvn/wrapper/maven-wrapper.jar
+
+# IDE
+.idea/
+*.iml
+.vscode/
+.classpath
+.project
+.settings/
+
+# Logs
+*.log
+logs/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Env / secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# CDK
+infra/cdk/cdk.out/
+infra/cdk/.cdk.staging/
+infra/cdk/cdk.context.json
+
+# Local overrides
+application-local.yml
+application-local.yaml
