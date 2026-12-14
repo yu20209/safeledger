@@ -2,9 +2,11 @@
 
 - 基线提交：`9380eda`（master 审查基线）
 - 第一批整改提交：`78021fb`（v1.1：Recovery / BusinessState / 指代 / Agent 状态 / OpenAPI / node_modules）
-- 第二批整改提交：紧随 `78021fb` 的 `fix(review-2026-12-14) v1.2 …`（Provenance 归属、快照时序绑定、仓库整理）
+- 第二批整改提交：`2c87928`（v1.2：Provenance 归属、快照时序绑定、仓库整理）
+- 第三批整改提交：`c1c9212`（OpenAPI 按真实生成结果替换）、`ecbdce2`（Confirm 门控顺序修复 + 集成测试实跑）
+- CI 结果：**GitHub Actions CI #14（`ecbdce2`）全部步骤通过**（Spotless / Unit tests / Maven verify 含 Testcontainers / CDK），耗时 2m 49s
 - 整改日期：2026-12-14
-- 验证环境：Windows + JDK 25 + Maven 3.9.4（本地无 Docker 守护进程）
+- 验证环境：Windows + JDK 25 + Maven 3.9.4（本地无 Docker 守护进程，集成测试用本机 PostgreSQL 替身实跑）
 
 ---
 
@@ -194,8 +196,8 @@ CI 在 `mvn verify` 阶段仍失败。为了拿到可复现的证据，本机用
 
 | 项 | 说明 |
 |----|------|
-| `OpenApiIT` 结果 | 本地无法验证，需 CI 复验 yaml 与生成结果完全一致 |
-| RecoveryIT / BusinessStateIT | 需要 Testcontainers，本轮未新增；租约逻辑已按严格条件实现，但缺少自动化用例证明 |
+| `OpenApiIT` 结果 | 已通过（CI #14 与本地实跑均绿） |
+| RecoveryIT / BusinessStateIT | 仍未新增独立测试类：租约与状态机由 `PendingActionIT` / `LimitsIT` / `ApprovalInvariantsIT` 间接覆盖，缺少“旧 Token / 无租约 / 并发认领”的专项目例 |
 | 快照 `sourceTurnId` | 已实现“用户说话前已存在的最新快照”时序绑定（`snapshotSeenAt`），但 `tool_snapshot` 仍未记录 turn id —— turn id 目前没有通过 MCP 请求头传递。若模型在本次 turn 内才列出列表，会回退到最新快照并记录 WARN |
 | ChatMemory 持久化 | 仍为 `InMemoryChatMemoryRepository`，服务重启会丢失自然语言历史。业务事实不受影响：BusinessState 在 PostgreSQL，且每轮推理前通过 MCP 内部接口重新注入。改用 `JdbcChatMemoryRepository` 需要给 agent-service 新增数据源、建表与部署配置，属于基础设施改动，本轮未做 |
 | 跨实例并发 | Agent 的 turn 锁是 JVM 内 `ReentrantLock`（256 分片），多实例部署需改为数据库 Advisory Lock |
@@ -208,4 +210,4 @@ CI 在 `mvn verify` 阶段仍失败。为了拿到可复现的证据，本机用
 
 本轮修复了复查指出的三个 P0 安全缺陷（Recovery 租约所有权、BusinessState 关联、指代否定解析）、两个 Agent 状态诚实性问题，以及 Provenance 的中文否定与跨请求参数拼接问题；同时完成仓库整理（依赖误提交、脚本与报告归类、README 归属）。
 
-**当前状态：代码层修复完成，本地 `spotless:check` 与 111 个单元测试全部通过；集成测试需在带 Docker 的 CI 环境完成验证。** 在 CI 全绿前，`master` 仍为候选交付版本，不应作为已验收版本对外声明。
+**当前状态：代码层修复完成；本地 `spotless:check`、111 个单元测试与 194 个集成测试（含 mock-bank-api 69、bank-mcp-server 53、agent-service 40、eval 32）全部通过；GitHub Actions CI #14 在 `ecbdce2` 上全绿。**
