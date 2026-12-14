@@ -341,17 +341,17 @@ paths:
     get:
       operationId: findByIdempotencyKey
       parameters:
-      - in: path
-        name: key
-        required: true
-        schema:
-          type: string
       - in: header
         name: X-Customer-Id
         required: true
         schema:
           type: string
           format: uuid
+      - in: path
+        name: key
+        required: true
+        schema:
+          type: string
       responses:
         "200":
           content:

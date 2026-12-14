@@ -33,9 +33,16 @@
 
 ### 1. OpenAPI 文档过期（CI 阻塞点）
 
-`api/bank-api.yaml` 缺少 `GET /transfers/by-idempotency/{key}`。已补充该路径定义（path 参数 `key` + header `X-Customer-Id`，响应 `TransferResponse`）。
+`api/bank-api.yaml` 缺少 `GET /transfers/by-idempotency/{key}`。v1.1 手工补齐后 CI 仍在 `OpenApiIT` 失败：`springdoc` 生成的参数顺序是 header `X-Customer-Id` 在前、path `key` 在后，而手工补写的是 path 在前，逐字比较不相等（本地复现：首个差异在第 7851 字符）。
 
-> 本地无法执行 `mvn -pl mock-bank-api verify -Dopenapi.update=true`：本机 Docker 守护进程未运行，Testcontainers 无法启动应用上下文。该验证需在 GitHub Actions 上完成。
+v1.2 改为**从运行中的应用取真实生成结果**，而不是手写：
+
+1. 用 `postgres` 超级用户在本地新建空库 `safeledger_bank_oa`（不触碰已有 `safeledger_bank` 数据），让 Flyway 建表并写入种子数据。
+2. 启动 `mock-bank-api`，请求 `GET /v3/api-docs.yaml`。
+3. 用该输出覆盖 `api/bank-api.yaml`（与 `-Dopenapi.update=true` 写出的内容一致）。
+4. 复核：生成结果与提交文件逐字节一致（11768 字节，仅 5 行参数顺序差异与 v1.1 手写版不同），末尾换行符合 `OpenApiIT.normalize()`。
+
+> 说明：`mvn -pl mock-bank-api verify -Dopenapi.update=true` 依赖 Testcontainers，本机无 Docker 守护进程无法执行；上述流程用本地 Postgres 达到了同等效果。CI 仍需作为最终确认。
 
 ### 2. Recovery 租约所有权（`PendingActionRepository.java`）
 
@@ -160,6 +167,7 @@ ALTER TABLE pending_action ADD COLUMN business_state_version INTEGER;
 | `mvn test`（全 5 模块，`mvn test`） | ✅ BUILD SUCCESS，共 111 个单元测试 0 失败 |
 | `mvn test-compile`（含全部 IT 源码） | ✅ 通过 |
 | `mvn package -DskipTests`（3 模块） | ✅ 通过 |
+| OpenAPI 等价验证 | ✅ 启动 `mock-bank-api` 取 `/v3/api-docs.yaml`，与提交的 `api/bank-api.yaml` 逐字节一致 |
 | `mvn verify`（Testcontainers IT） | ⛔ 本地未执行：Docker 守护进程不可用 |
 
 > 说明：本机未安装可运行的 Docker Desktop/daemon，`mvn verify` 的集成测试阶段无法在本地执行。CI（GitHub Actions，带 Docker）是唯一可完成 `OpenApiIT`、`PendingActionIT`、`RecoveryIT` 等验证的环境。在 CI 全绿之前，不能宣称集成测试已通过。
