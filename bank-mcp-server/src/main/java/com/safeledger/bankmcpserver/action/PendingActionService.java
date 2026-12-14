@@ -169,6 +169,15 @@ public class PendingActionService {
         underCustomerLock(
             caller,
             () -> {
+              // 0. The action's own row decides first. Confirm on an action that was already
+              // executed, cancelled or superseded is NOT_PENDING — the caller must keep seeing
+              // ACTION_NOT_PENDING / ACTION_SUPERSEDED, not a BusinessState rejection. The
+              // BusinessState gate below only decides for actions that are still PENDING.
+              PendingAction existing =
+                  repository.findOwned(actionId, caller.customerId()).orElse(null);
+              if (existing != null && existing.status() != PendingAction.Status.PENDING) {
+                return new ConfirmGate(false, ConfirmOutcome.NOT_PENDING, existing);
+              }
               // 1. Ownership + version gate. Preferred path: the action carries an explicit
               // business_state_id / business_state_version link, so we verify against THAT state
               // rather than trusting the session's "latest" one (which a newer request may have

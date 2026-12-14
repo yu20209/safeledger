@@ -152,6 +152,21 @@ ALTER TABLE pending_action ADD COLUMN business_state_version INTEGER;
 
 新增 `AgentStateHonestyTest`（4/4 通过）：`WAITING_CONFIRM → TASK_AWAITING_CONFIRMATION`、各终态分类互不混淆、`claimsCompletion` 能识别“已转账 / 转账成功 / succeeded”，且不会把“已创建请求，尚未扣款”和“结果未知”误判为完成。
 
+### 11. 集成测试实跑与两处回归修复（v1.2 追加）
+
+CI 在 `mvn verify` 阶段仍失败。为了拿到可复现的证据，本机用**临时**手段跑起了集成测试：把两个 Testcontainers 基类（`McpIntegrationTestBase`、`mock-bank-api/IntegrationTestBase`）临时指向本机 PostgreSQL 的空库（`safeledger_mcp_oa` / `safeledger_bank_oa`），**验证后已还原，未提交**。
+
+首轮结果与修复：
+
+| 模块 | 首轮 | 原因 | 修复后 |
+|------|------|------|--------|
+| mock-bank-api | 69/69 通过（含 `OpenApiIT`） | —（yaml 已按真实生成结果替换） | 69/69 |
+| bank-mcp-server | 53 个 IT，**3 失败** | `PendingActionService.confirm` 的 BusinessState 门控排在了"动作自身状态"之前，已 EXECUTED / SUPERSEDED 的动作被返回成 `REQUEST_SUPERSEDED` 而不是 `ACTION_NOT_PENDING` / `ACTION_SUPERSEDED` | 53/53 |
+| agent-service | 40 个 IT，**1 失败** | `ChatIT.toolCallsPerTurnAreCapped` 断言“恰好 10 轮”，但既有的“重复工具调用检测”会在同一调用重复 2 次时提前结束本轮（该断言早于该保护，长期未被 CI 跑到） | 40/40（断言改为 2–10 轮，上限与“不假装完成”仍严格断言） |
+| eval | 32 个测试，2 个跳过（需真实模型） | — | 通过 |
+
+**代码修复**：`confirm()` 门控新增第 0 步——先看动作行自身状态，非 `PENDING` 直接返回 `NOT_PENDING`（控制器仍回 `ACTION_SUPERSEDED` / `ACTION_NOT_PENDING`），只有仍处于 `PENDING` 的动作才进入 BusinessState 版本门控。这样既保留了 P0 的“旧请求不能被确认”语义，也不破坏原有对外错误码契约。
+
 ---
 
 ## 三、本地验证结果
@@ -168,7 +183,8 @@ ALTER TABLE pending_action ADD COLUMN business_state_version INTEGER;
 | `mvn test-compile`（含全部 IT 源码） | ✅ 通过 |
 | `mvn package -DskipTests`（3 模块） | ✅ 通过 |
 | OpenAPI 等价验证 | ✅ 启动 `mock-bank-api` 取 `/v3/api-docs.yaml`，与提交的 `api/bank-api.yaml` 逐字节一致 |
-| `mvn verify`（Testcontainers IT） | ⛔ 本地未执行：Docker 守护进程不可用 |
+| 集成测试（本地 PostgreSQL 替身） | ✅ mock-bank-api 69/69（含 `OpenApiIT`）、bank-mcp-server 53/53、agent-service 40/40、eval 32（2 跳过） |
+| `mvn verify`（Testcontainers 原版） | ⛔ 本地 Docker 守护进程不可用；由 CI 做最终确认 |
 
 > 说明：本机未安装可运行的 Docker Desktop/daemon，`mvn verify` 的集成测试阶段无法在本地执行。CI（GitHub Actions，带 Docker）是唯一可完成 `OpenApiIT`、`PendingActionIT`、`RecoveryIT` 等验证的环境。在 CI 全绿之前，不能宣称集成测试已通过。
 
