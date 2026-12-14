@@ -337,6 +337,30 @@ paths:
           description: OK
       tags:
       - transfer-controller
+  /transfers/by-idempotency/{key}:
+    get:
+      operationId: findByIdempotencyKey
+      parameters:
+      - in: path
+        name: key
+        required: true
+        schema:
+          type: string
+      - in: header
+        name: X-Customer-Id
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        "200":
+          content:
+            '*/*':
+              schema:
+                $ref: "#/components/schemas/TransferResponse"
+          description: OK
+      tags:
+      - transfer-controller
 components:
   schemas:
     AccountResponse:

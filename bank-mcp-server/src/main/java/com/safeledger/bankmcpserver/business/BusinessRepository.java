@@ -175,6 +175,141 @@ public class BusinessRepository {
     }
   }
 
+  /** The business parameters a write tool has just bound, before they are linked to an action. */
+  public record Draft(
+      String intent,
+      UUID fromAccountId,
+      UUID payeeId,
+      java.math.BigDecimal amount,
+      UUID cardId,
+      UUID transactionId,
+      Integer payeeIndex,
+      UUID payeeSnapshotId,
+      String referentText) {}
+
+  /**
+   * Atomically persist the bound parameters and link them to the {@code actionId} that was just
+   * created, in the SAME transaction that inserted the action. Version is bumped under an
+   * optimistic-lock guard ({@code where version = expected}); a conflict throws so the whole
+   * transaction (including the action insert) rolls back. This is what closes the "BusinessState
+   * and PendingAction never actually reference each other" gap: after this returns, the state
+   * points at the exact action that Confirm will later execute.
+   *
+   * @return the new version
+   * @throws IllegalStateException if another writer changed the row (version conflict)
+   */
+  public int linkPendingAction(
+      UUID customerId, String sessionId, Draft d, UUID actionId, Instant now) {
+    Optional<BusinessState> existing = find(customerId, sessionId);
+    if (existing.isPresent()) {
+      BusinessState s = existing.get();
+      int rows =
+          jdbc.update(
+              "update business_state set intent=?, from_account_id=?, payee_id=?, amount=?,"
+                  + " card_id=?, transaction_id=?, payee_index=?, payee_snapshot_id=?,"
+                  + " referent_text=?, status=?, version = version + 1, pending_action_id=?,"
+                  + " updated_at=? where id=? and version=?",
+              d.intent(),
+              d.fromAccountId(),
+              d.payeeId(),
+              d.amount(),
+              d.cardId(),
+              d.transactionId(),
+              d.payeeIndex(),
+              d.payeeSnapshotId(),
+              d.referentText(),
+              "WAITING_CONFIRM",
+              actionId,
+              Timestamp.from(now),
+              s.id(),
+              s.version());
+      if (rows != 1) {
+        throw new IllegalStateException(
+            "BusinessState version conflict (expected "
+                + s.version()
+                + ") for session "
+                + sessionId);
+      }
+      return s.version() + 1;
+    }
+    jdbc.update(
+        "insert into business_state (id, customer_id, session_id, intent, from_account_id,"
+            + " payee_id, amount, card_id, transaction_id, payee_index, payee_snapshot_id,"
+            + " referent_text, status, version, pending_action_id, created_at, updated_at)"
+            + " values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        UUID.randomUUID(),
+        customerId,
+        sessionId,
+        d.intent(),
+        d.fromAccountId(),
+        d.payeeId(),
+        d.amount(),
+        d.cardId(),
+        d.transactionId(),
+        d.payeeIndex(),
+        d.payeeSnapshotId(),
+        d.referentText(),
+        "WAITING_CONFIRM",
+        1,
+        actionId,
+        Timestamp.from(now),
+        Timestamp.from(now));
+    return 1;
+  }
+
+  /**
+   * Mirror a terminal PendingAction status onto the BusinessState that owns it. The {@code
+   * pending_action_id = ?} guard is deliberate: an older action finishing late must never overwrite
+   * the state of a newer action that replaced it.
+   */
+  public Optional<BusinessState> findById(UUID id) {
+    return jdbc.query("select * from business_state where id = ?", STATE_MAPPER, id).stream()
+        .findFirst();
+  }
+
+  /** Stamps the owning state id + version onto the action row (same transaction as creation). */
+  public int linkActionToState(UUID actionId, UUID stateId, int stateVersion) {
+    return jdbc.update(
+        "update pending_action set business_state_id = ?, business_state_version = ?"
+            + " where id = ? and status = 'PENDING'",
+        stateId,
+        stateVersion,
+        actionId);
+  }
+
+  /** The state link recorded on an action, if it was created through the write-tool path. */
+  public record ActionStateLink(UUID stateId, Integer version) {}
+
+  public Optional<ActionStateLink> findActionStateLink(UUID actionId) {
+    return jdbc
+        .query(
+            "select business_state_id, business_state_version from pending_action where id = ?",
+            (rs, i) ->
+                new ActionStateLink(
+                    rs.getObject("business_state_id", UUID.class),
+                    (Integer) rs.getObject("business_state_version")),
+            actionId)
+        .stream()
+        .findFirst()
+        .filter(l -> l.stateId() != null);
+  }
+
+  /**
+   * Mirror a terminal PendingAction status onto the BusinessState that owns it. The {@code
+   * pending_action_id = ?} guard is deliberate: an older action finishing late must never overwrite
+   * the state of a newer action that replaced it.
+   */
+  public void syncActionStatus(UUID customerId, String sessionId, UUID actionId, String status) {
+    jdbc.update(
+        "update business_state set status = ?, version = version + 1, updated_at = ?"
+            + " where customer_id = ? and session_id = ? and pending_action_id = ?",
+        status,
+        Timestamp.from(Instant.now()),
+        customerId,
+        sessionId,
+        actionId);
+  }
+
   public void clear(UUID customerId, String sessionId) {
     jdbc.update(
         "delete from business_state where customer_id = ? and session_id = ?",

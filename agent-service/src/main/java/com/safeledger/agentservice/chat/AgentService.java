@@ -303,6 +303,14 @@ public class AgentService {
 
       List<Message> messages = new ArrayList<>();
       messages.add(new SystemMessage(systemPrompt.render()));
+      // Task 5: inject the server-trusted business state BEFORE the model reasons, so a multi-turn
+      // task ("transfer" → "5000" → "the first payee") is recognised as ONE in-progress task
+      // instead of three unrelated requests. This is structured server data, not a user message: it
+      // is never written to ChatMemory and the model cannot edit it.
+      String stateContext = trustedStateContext(session, traceId);
+      if (stateContext != null) {
+        messages.add(new SystemMessage(stateContext));
+      }
       messages.addAll(memory.get(session.sessionId()));
       messages.add(new UserMessage(customerText));
       Prompt prompt = new Prompt(messages, options);
@@ -444,6 +452,19 @@ public class AgentService {
                   : answer(response).getText();
       if (reply == null || reply.isBlank()) {
         reply = UNFINISHED_REPLY;
+      }
+      // Task 5: never let the model describe a non-final backend state as a completed transfer.
+      // The backend status is authoritative; the reply is rewritten to match it.
+      if ("TASK_AWAITING_CONFIRMATION".equals(stateCompletion) && claimsCompletion(reply)) {
+        log.warn("Model claimed completion while BusinessState=WAITING_CONFIRM — rewriting reply");
+        reply =
+            "I've created the transfer request, but nothing has been sent yet. Please press"
+                + " Confirm in the app to authorise it.";
+      } else if ("TASK_UNKNOWN_RESULT".equals(stateCompletion) && claimsCompletion(reply)) {
+        log.warn("Model claimed completion while BusinessState=UNKNOWN — rewriting reply");
+        reply =
+            "The last operation's result is not confirmed yet. I'm still verifying it — please"
+                + " don't repeat the transfer.";
       }
       // If model STOPped but BusinessState says the task is mid-progress, and the reply is still
       // UNFINISHED_REPLY (or blank), append a gentle note so the user knows what remains.
@@ -649,12 +670,32 @@ public class AgentService {
     Object pending = s.get("pendingActionId");
     if (intent == null || intent.toString().isBlank()) return "NO_BUSINESS_INTENT";
     boolean hasPending = pending != null && !pending.toString().isBlank();
-    String statusStr = status == null ? "" : status.toString();
-    if (hasPending) return "TASK_PROGRESSING";
-    if ("PARAMS_READY".equals(statusStr)) return "TASK_PARAMS_READY";
-    if ("EXECUTED".equals(statusStr) || "WAITING_CONFIRM".equals(statusStr))
-      return "TASK_EXECUTED_OR_DONE";
-    return "TASK_IN_PROGRESS_BUT_NO_PENDING";
+    String statusStr = status == null ? "" : status.toString().toUpperCase(java.util.Locale.ROOT);
+    // Authoritative status wins over the mere existence of a pending action: an action may exist
+    // while the state is already EXECUTED / FAILED / CANCELLED.
+    switch (statusStr) {
+      case "EXECUTED":
+        return "TASK_EXECUTED";
+      case "FAILED":
+        return "TASK_FAILED";
+      case "UNKNOWN":
+        return "TASK_UNKNOWN_RESULT";
+      case "REVIEW_REQUIRED":
+        return "TASK_REVIEW_REQUIRED";
+      case "CANCELLED", "SUPERSEDED", "EXPIRED":
+        return "TASK_CLOSED";
+      case "CONFIRMING":
+        return "TASK_EXECUTING";
+      case "WAITING_CONFIRM":
+        // Waiting for the customer to press Confirm — this is NOT "done". The old code folded it
+        // into TASK_EXECUTED_OR_DONE, which is exactly the "claims it transferred while nothing has
+        // left the account" bug.
+        return "TASK_AWAITING_CONFIRMATION";
+      default:
+        if (hasPending) return "TASK_PROGRESSING";
+        if ("PARAMS_READY".equals(statusStr)) return "TASK_PARAMS_READY";
+        return "TASK_IN_PROGRESS_BUT_NO_PENDING";
+    }
   }
 
   /**
@@ -674,6 +715,53 @@ public class AgentService {
     if (payeeIndex != null) sb.append(" to the payee at index ").append(payeeIndex);
     sb.append(".)").toString();
     return sb.toString();
+  }
+
+  /**
+   * Builds the trusted business-context message injected at turn start, or null when there is no
+   * business state to report. Deliberately terse and factual — the model must present the backend's
+   * status, never invent progress.
+   */
+  private String trustedStateContext(CustomerSession session, String traceId) {
+    try {
+      Map<String, Object> s = businessState.getState(session);
+      if (s == null || s.isEmpty()) return null;
+      Object intent = s.get("intent");
+      if (intent == null || intent.toString().isBlank()) return null;
+      StringBuilder sb =
+          new StringBuilder("[TRUSTED BUSINESS STATE — server-verified, do not edit]\n");
+      sb.append("intent=").append(intent);
+      if (s.get("status") != null) sb.append(", status=").append(s.get("status"));
+      if (s.get("amount") != null) sb.append(", amount=").append(s.get("amount"));
+      if (s.get("payeeIndex") != null) sb.append(", payeeIndex=").append(s.get("payeeIndex"));
+      if (s.get("payeeId") != null) sb.append(", payeeId=").append(s.get("payeeId"));
+      if (s.get("fromAccountId") != null)
+        sb.append(", fromAccountId=").append(s.get("fromAccountId"));
+      if (s.get("pendingActionId") != null)
+        sb.append(", pendingActionId=").append(s.get("pendingActionId"));
+      sb.append("\nRules: WAITING_CONFIRM means the request exists but NO money has moved — never")
+          .append(" say it was transferred. UNKNOWN means the result is not known yet — never say")
+          .append(" it succeeded or failed. Only status=EXECUTED may be described as completed.");
+      logTrace(traceId, "business_state_injected", 0, "status=" + s.get("status"));
+      return sb.toString();
+    } catch (Exception e) {
+      log.warn("BusinessState context injection failed: {}", e.getMessage());
+      return null;
+    }
+  }
+
+  /**
+   * True when the text asserts money has moved / the task is finished. Used to catch a model that
+   * reports success while the backend says otherwise.
+   */
+  static boolean claimsCompletion(String reply) {
+    if (reply == null) return false;
+    return java.util.regex.Pattern.compile(
+            "\\b(?:transferred|sent|paid|completed|done|succeeded|successful)\\b"
+                + "|已(?:经)?(?:转账|转出|支付|完成)|转账成功|支付成功",
+            java.util.regex.Pattern.CASE_INSENSITIVE)
+        .matcher(reply)
+        .find();
   }
 
   /** R4: Classify an exception from the model call into a structured end reason. */

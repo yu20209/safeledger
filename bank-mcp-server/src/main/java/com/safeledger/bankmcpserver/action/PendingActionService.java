@@ -169,32 +169,65 @@ public class PendingActionService {
         underCustomerLock(
             caller,
             () -> {
-              // 1. BusinessState must exist and either not have a pending action yet, or still
-              // point at THIS action. Either case → proceed.
-              Optional<BusinessState> bsOpt =
-                  businessRepo.find(caller.customerId(), caller.sessionId());
-              if (bsOpt.isPresent()) {
-                BusinessState bs = bsOpt.get();
-                String status = bs.status();
-                if ("CANCELLED".equalsIgnoreCase(status)) {
+              // 1. Ownership + version gate. Preferred path: the action carries an explicit
+              // business_state_id / business_state_version link, so we verify against THAT state
+              // rather than trusting the session's "latest" one (which a newer request may have
+              // already redirected). Legacy/internal actions have no link and fall through to the
+              // session-scoped check.
+              Optional<BusinessRepository.ActionStateLink> link =
+                  businessRepo.findActionStateLink(actionId);
+              if (link.isPresent()) {
+                BusinessRepository.ActionStateLink l = link.get();
+                Optional<BusinessState> ownedState = businessRepo.findById(l.stateId());
+                if (ownedState.isEmpty()) {
                   log.warn(
-                      "Confirm rejected: BusinessState is CANCELLED for session={}",
-                      caller.sessionId());
-                  return new ConfirmGate(false, ConfirmOutcome.CANCELLED, null);
-                }
-                UUID bsPending = bs.pendingActionId();
-                if (bsPending != null && !bsPending.equals(actionId)) {
-                  log.warn(
-                      "Confirm rejected: actionId={} superseded by BusinessState pendingActionId={}",
-                      actionId,
-                      bsPending);
+                      "Confirm rejected: linked BusinessState {} is missing for action={}",
+                      l.stateId(),
+                      actionId);
                   return new ConfirmGate(false, ConfirmOutcome.SUPERSEDED, null);
                 }
-                if (bsPending == null && "WAITING_CONFIRM".equalsIgnoreCase(status)) {
-                  // BS says WAITING_CONFIRM but has no pendingActionId — inconsistent state; we
-                  // know an action exists because we fetched it above, so allow proceed. This
-                  // catches a rare edge where BS lost its pendingActionId but the action row is
-                  // still legitimate.
+                BusinessState bs = ownedState.get();
+                if (l.version() != null && bs.version() != l.version()) {
+                  log.warn(
+                      "Confirm rejected: version mismatch action={} boundVersion={} currentVersion={}",
+                      actionId,
+                      l.version(),
+                      bs.version());
+                  return new ConfirmGate(false, ConfirmOutcome.SUPERSEDED, null);
+                }
+                if (bs.pendingActionId() == null || !bs.pendingActionId().equals(actionId)) {
+                  log.warn(
+                      "Confirm rejected: action={} is not the state's pending action ({})",
+                      actionId,
+                      bs.pendingActionId());
+                  return new ConfirmGate(false, ConfirmOutcome.SUPERSEDED, null);
+                }
+                if ("CANCELLED".equalsIgnoreCase(bs.status())
+                    || "SUPERSEDED".equalsIgnoreCase(bs.status())) {
+                  return new ConfirmGate(false, ConfirmOutcome.CANCELLED, null);
+                }
+              } else {
+                Optional<BusinessState> bsOpt =
+                    businessRepo.find(caller.customerId(), caller.sessionId());
+                if (bsOpt.isPresent()) {
+                  BusinessState bs = bsOpt.get();
+                  String status = bs.status();
+                  if ("CANCELLED".equalsIgnoreCase(status)
+                      || "SUPERSEDED".equalsIgnoreCase(status)) {
+                    log.warn(
+                        "Confirm rejected: BusinessState is {} for session={}",
+                        status,
+                        caller.sessionId());
+                    return new ConfirmGate(false, ConfirmOutcome.CANCELLED, null);
+                  }
+                  UUID bsPending = bs.pendingActionId();
+                  if (bsPending != null && !bsPending.equals(actionId)) {
+                    log.warn(
+                        "Confirm rejected: actionId={} superseded by BusinessState pendingActionId={}",
+                        actionId,
+                        bsPending);
+                    return new ConfirmGate(false, ConfirmOutcome.SUPERSEDED, null);
+                  }
                 }
               }
               // 2. Only now, do we try markConfirmed. We already hold the Advisory Lock on the
@@ -281,6 +314,14 @@ public class PendingActionService {
           e);
     }
     repository.markFinished(actionId, finalStatus, result, Instant.now());
+    // Mirror the terminal status onto the owning BusinessState (guarded by pending_action_id, so a
+    // late finish of an older action can never overwrite a newer one's state).
+    try {
+      businessRepo.syncActionStatus(
+          caller.customerId(), caller.sessionId(), actionId, finalStatus.name());
+    } catch (RuntimeException e) {
+      log.warn("BusinessState status sync failed for action={}: {}", actionId, e.getMessage());
+    }
     if (finalStatus == PendingAction.Status.EXECUTED) {
       audit.action(
           AuditLog.EventType.ACTION_EXECUTED,
@@ -440,25 +481,34 @@ public class PendingActionService {
     // Task 1.2: BOTH UNKNOWN and CONFIRMED now share the same retry ceiling. Previously only
     // UNKNOWN had a retry guard, so stale CONFIRMED could spin forever.
     if (action.retryCount() >= maxRetries) {
-      repository.recoverUnknown(
-          action.id(),
-          claimToken,
-          PendingAction.Status.REVIEW_REQUIRED,
-          Json.write(
-              Map.of(
-                  "ok",
-                  false,
-                  "code",
-                  "RETRY_BUDGET_EXHAUSTED",
-                  "actionStatus",
-                  action.status().name(),
-                  "retryCount",
-                  action.retryCount(),
-                  "maxRetries",
-                  maxRetries,
-                  "idempotencyKey",
-                  action.idempotencyKey())),
-          now);
+      int rows =
+          repository.recoverUnknown(
+              action.id(),
+              claimToken,
+              PendingAction.Status.REVIEW_REQUIRED,
+              Json.write(
+                  Map.of(
+                      "ok",
+                      false,
+                      "code",
+                      "RETRY_BUDGET_EXHAUSTED",
+                      "actionStatus",
+                      action.status().name(),
+                      "retryCount",
+                      action.retryCount(),
+                      "maxRetries",
+                      maxRetries,
+                      "idempotencyKey",
+                      action.idempotencyKey())),
+              now);
+      if (rows != 1) {
+        // Lease lost (or row already terminal) — another worker owns it now. Not our success.
+        log.warn(
+            "Escalation skipped: lease no longer owned for actionId={} (updatedRows={})",
+            action.id(),
+            rows);
+        return false;
+      }
       audit.actionUnknown(
           new CallerIdentity(action.customerId(), action.sessionId()),
           action.toolName(),
@@ -502,7 +552,7 @@ public class PendingActionService {
                   actualPayee,
                   actualAmount);
               repository.incrementRetry(
-                  action.id(), claimToken, now, "argument_mismatch_with_bank_record", maxRetries);
+                  action.id(), claimToken, now, "argument_mismatch_with_bank_record");
               return false; // keep in current status, retry later
             }
             // Arguments match → authoritative EXECUTED.
@@ -520,6 +570,15 @@ public class PendingActionService {
             int updated =
                 repository.recoverUnknown(
                     action.id(), claimToken, PendingAction.Status.EXECUTED, successJson, now);
+            if (updated != 1) {
+              // Lost the lease mid-flight — do NOT claim this as recovered, and do NOT audit a
+              // success that we did not write.
+              log.warn(
+                  "Recovered-EXECUTED write skipped: lease lost for actionId={} (updatedRows={})",
+                  action.id(),
+                  updated);
+              return false;
+            }
             audit.actionRecoveredFromUnknown(action.id(), action.idempotencyKey());
             log.info(
                 "Recovered action to EXECUTED: actionId={} from={} updatedRows={}",
@@ -541,8 +600,7 @@ public class PendingActionService {
             }
             // UNKNOWN + no bank record → keep UNKNOWN + exponential backoff. Non-terminal.
             int nextRetryCount =
-                repository.incrementRetry(
-                    action.id(), claimToken, now, "bank_no_record_yet", maxRetries);
+                repository.incrementRetry(action.id(), claimToken, now, "bank_no_record_yet");
             log.info(
                 "Bank has no record for UNKNOWN action (retryCount={}) — keep UNKNOWN, back off",
                 nextRetryCount);
@@ -555,11 +613,7 @@ public class PendingActionService {
           // REVIEW_REQUIRED when budget is exhausted, so a human reconciles.
           int nextRetryCount =
               repository.incrementRetry(
-                  action.id(),
-                  claimToken,
-                  now,
-                  "no_recovery_query_for_" + action.toolName(),
-                  maxRetries);
+                  action.id(), claimToken, now, "no_recovery_query_for_" + action.toolName());
           log.warn(
               "Non-transfer action has no safe recovery endpoint: toolName={} actionId={}"
                   + " retryCount={}",
@@ -573,8 +627,7 @@ public class PendingActionService {
       // Recovery query itself failed — bank unreachable, network flake, DB transient.
       // Same policy as bank-no-record: bump retry + back off, stay in current status.
       String reason = shortReason(e);
-      int nextRetryCount =
-          repository.incrementRetry(action.id(), claimToken, now, reason, maxRetries);
+      int nextRetryCount = repository.incrementRetry(action.id(), claimToken, now, reason);
       log.warn(
           "Recovery query crashed: actionId={} retriesNow={} reason={}",
           action.id(),
@@ -602,8 +655,16 @@ public class PendingActionService {
                   bankResult,
                   "recovered_from",
                   "CONFIRMED_STALE_NO_BANK_RECORD"));
-      repository.recoverUnknown(
-          action.id(), claimToken, PendingAction.Status.EXECUTED, successJson, now);
+      int wrote =
+          repository.recoverUnknown(
+              action.id(), claimToken, PendingAction.Status.EXECUTED, successJson, now);
+      if (wrote != 1) {
+        log.warn(
+            "Re-exec succeeded at the bank but state write was skipped (lease lost): actionId={}"
+                + " — recovery will re-verify via idempotency key",
+            action.id());
+        return false;
+      }
       audit.action(
           AuditLog.EventType.ACTION_EXECUTED,
           new CallerIdentity(action.customerId(), action.sessionId()),
@@ -636,7 +697,7 @@ public class PendingActionService {
     } catch (RuntimeException e) {
       // Re-execution crashed → UNKNOWN again, with exponential backoff.
       String reason = shortReason(e);
-      repository.incrementRetry(action.id(), claimToken, now, "re_execute_failed:" + reason, 5);
+      repository.incrementRetry(action.id(), claimToken, now, "re_execute_failed:" + reason);
       log.warn(
           "Stale CONFIRMED re-execution crashed (back to UNKNOWN): actionId={} reason={}",
           action.id(),

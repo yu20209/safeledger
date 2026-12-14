@@ -174,9 +174,13 @@ public class PendingActionRepository {
    * re-claim it. Returns true if this call won the lease.
    */
   public boolean claimRecoveryLease(UUID id, UUID claimToken, Instant now, long leaseSeconds) {
+    // Only claim rows that are still recoverable AND do not have a live lease held by someone else.
+    // The status guard stops us from renting a row that was already driven to a terminal state
+    // between the SELECT in findUnknown() and this UPDATE.
     return jdbc.update(
             "update pending_action set recovery_claim = ?, recovery_claim_expires_at = ?"
                 + " where id = ?"
+                + "   and status in ('UNKNOWN', 'CONFIRMED')"
                 + "   and (recovery_claim is null or recovery_claim_expires_at < ?)",
             claimToken,
             Timestamp.from(now.plusSeconds(leaseSeconds)),
@@ -194,21 +198,30 @@ public class PendingActionRepository {
         claimToken);
   }
 
-  /** Flip to a terminal status, guarded by lease ownership so stale claims cannot overwrite. */
+  /**
+   * Flip to a terminal status, guarded by strict lease ownership. A caller may only write when it
+   * still holds an UNEXPIRED lease: {@code recovery_claim = claimToken AND
+   * recovery_claim_expires_at > now}. The previous {@code OR recovery_claim IS NULL} fallback is
+   * removed — it let a worker that had already lost its lease (or any caller with no lease at all)
+   * overwrite the row. Returns the number of rows updated; callers MUST treat anything other than 1
+   * as "another worker won" and must not report success.
+   */
   public int recoverUnknown(
       UUID id, UUID claimToken, PendingAction.Status newStatus, String resultJson, Instant now) {
     return jdbc.update(
         "update pending_action set status = ?, result = ?::jsonb, executed_at = ?,"
             + " recovery_claim = null, recovery_claim_expires_at = null, updated_at = ?"
             + " where id = ?"
-            + "   and (recovery_claim = ? or recovery_claim is null)"
+            + "   and recovery_claim = ?"
+            + "   and recovery_claim_expires_at > ?"
             + "   and status in ('UNKNOWN', 'CONFIRMED')",
         newStatus.name(),
         resultJson,
         Timestamp.from(now),
         Timestamp.from(now),
         id,
-        claimToken);
+        claimToken,
+        Timestamp.from(now));
   }
 
   /**
@@ -217,27 +230,37 @@ public class PendingActionRepository {
    * 960s, ... capped at 24h and at {@code maxRetries} where callers should escalate. Uses base-2
    * exponential: 30 * 2^n seconds, which converges to a daily cadence after ~13 tries.
    */
-  public int incrementRetry(
-      UUID id, UUID claimToken, Instant now, String lastReason, int maxRetries) {
-    // Read current retry count first (needed to compute next_retry_at before the UPDATE).
-    Integer current =
-        jdbc.queryForObject(
-            "select retry_count from pending_action where id = ?", Integer.class, id);
-    int nextRetry = (current == null ? 0 : current) + 1;
-    long delaySec = Math.min(30L * (1L << Math.min(nextRetry - 1, 12)), 86400L); // cap 24h
-    Instant nextRetryAt = now.plusSeconds(delaySec);
-    jdbc.update(
-        "update pending_action set retry_count = ?, last_unknown_reason = ?,"
-            + " next_retry_at = ?, updated_at = ?,"
-            + " recovery_claim = null, recovery_claim_expires_at = null"
-            + " where id = ? and recovery_claim = ? and status in ('UNKNOWN', 'CONFIRMED')",
-        nextRetry,
-        lastReason,
-        Timestamp.from(nextRetryAt),
-        Timestamp.from(now),
-        id,
-        claimToken);
-    return nextRetry;
+  /**
+   * Increment retry AND apply exponential backoff for the next sweep, atomically in SQL. The
+   * backoff schedule is 30s * 2^n capped at 24h: 30s, 60s, 120s, 240s, 480s, ... Uses a single
+   * UPDATE ... RETURNING so two concurrent workers cannot overwrite each other's retry_count (the
+   * old read-then-write was a lost-update race). The lease ownership guard matches recoverUnknown:
+   * the caller must still hold an unexpired lease.
+   *
+   * @return the new retry_count, or -1 when the caller no longer owns the lease / the row left the
+   *     recoverable states (i.e. another worker won). Callers must not treat -1 as success.
+   */
+  public int incrementRetry(UUID id, UUID claimToken, Instant now, String lastReason) {
+    var rows =
+        jdbc.query(
+            "update pending_action set"
+                + " retry_count = retry_count + 1,"
+                + " last_unknown_reason = ?,"
+                + " next_retry_at = ?::timestamptz + make_interval(secs =>"
+                + "   least(30 * power(2, least(retry_count, 12)), 86400)),"
+                + " updated_at = ?,"
+                + " recovery_claim = null, recovery_claim_expires_at = null"
+                + " where id = ? and recovery_claim = ? and recovery_claim_expires_at > ?"
+                + "   and status in ('UNKNOWN', 'CONFIRMED')"
+                + " returning retry_count",
+            (rs, i) -> rs.getInt(1),
+            lastReason,
+            Timestamp.from(now),
+            Timestamp.from(now),
+            id,
+            claimToken,
+            Timestamp.from(now));
+    return rows.isEmpty() ? -1 : rows.get(0);
   }
 
   /** Open actions, leaving out the session's transfers, which a new transfer will supersede. */

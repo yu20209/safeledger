@@ -48,6 +48,23 @@ public class ReferentResolver {
   private static final Pattern NEAR_PAYEE =
       Pattern.compile("(收款人|payee|beneficiary|对方|人|recipient)", Pattern.CASE_INSENSITIVE);
 
+  /** Clause separators, including the Chinese comma and the adversative conjunctions. */
+  private static final Pattern CLAUSE_SPLIT =
+      Pattern.compile("[;!?\\n,，。；]|\\s(?:but|instead|rather)\\s|但是|不过|但|而是");
+
+  /**
+   * Negation markers on a single clause. Chinese 不要/不是/别/不用/除了 mean "not that one"; English not /
+   * n't / never / except / other than mean the same. A negated clause must never be used to pick a
+   * payee.
+   */
+  private static final Pattern NEGATION =
+      Pattern.compile(
+          "不要|不是|不用|不需要|除了|别|n['’]t\\b|\\b(?:not|never|dont|don't|cannot|except|other\\s+than)\\b",
+          Pattern.CASE_INSENSITIVE);
+
+  /** One ordinal mention found in a single utterance, with the clause it sits in. */
+  private record Candidate(int index, String referentText, String clause, boolean negated) {}
+
   public enum Kind {
     /** Customer used a referent we resolved to an index. */
     REFERENT_INDEX,
@@ -71,56 +88,88 @@ public class ReferentResolver {
   }
 
   public ReferentResult resolvePayeeReferent(CallerIdentity caller) {
+    // recent() returns newest-first. Negation filtering happens per clause below (Chinese and
+    // English), which is stricter than ProvenancePolicy.affirmed(): that splitter does not break on
+    // the Chinese comma, so "不要第一个，给第三个" would be dropped wholesale instead of resolving
+    // to the third payee.
     return resolvePayeeReferent(utterances.recent(caller));
   }
 
-  /** Package-visible for unit tests. */
+  /**
+   * Package-visible for unit tests.
+   *
+   * <p>Resolution rules (newest instruction wins, negations never select):
+   *
+   * <ul>
+   *   <li>"给第三个收款人转账" → index 2
+   *   <li>"不要第一个，给第三个" → index 2 (the negated clause is dropped, the affirmative one wins)
+   *   <li>"不要第一个" → UNRESOLVED (all mentions negated — must not auto-select)
+   *   <li>a single utterance naming two different indices → UNRESOLVED (ambiguous, ask the
+   *       customer)
+   * </ul>
+   */
   ReferentResult resolvePayeeReferent(List<String> affirmedUtterances) {
     boolean hasIntent = affirmedUtterances.stream().anyMatch(t -> PAYEE_NEARBY.matcher(t).find());
 
-    // Chinese ordinals — scan each affirmed clause
-    for (String clause : affirmedUtterances) {
-      Matcher m = CN_ORDINAL.matcher(clause);
-      while (m.find()) {
-        String ord = m.group("ord");
-        int idx = parseCnOrdinal(ord);
-        if (idx < 0) continue;
-        int end = Math.min(clause.length(), m.end() + 10);
-        String tail = clause.substring(m.start(), end);
-        if (NEAR_PAYEE.matcher(tail).find()) {
-          log.info(
-              "[REFERENT] CN ordinal parsed: ord={} → index={} clause=\"{}\"",
-              ord,
-              idx,
-              clause.substring(0, Math.min(clause.length(), 60)));
-          return new ReferentResult(
-              Kind.REFERENT_INDEX, idx, clause.substring(m.start(), m.end()), clause, hasIntent);
-        }
+    for (String utterance : affirmedUtterances) {
+      List<Candidate> candidates = candidatesIn(utterance);
+      if (candidates.isEmpty()) {
+        continue; // this utterance says nothing about an ordinal — look at the next one
       }
-    }
-
-    // English ordinals
-    for (String clause : affirmedUtterances) {
-      Matcher m = EN_ORDINAL.matcher(clause);
-      while (m.find()) {
-        String ord = m.group("ord").toLowerCase(Locale.ROOT);
-        int idx = parseEnOrdinal(ord);
-        if (idx < 0) continue;
-        int end = Math.min(clause.length(), m.end() + 15);
-        String tail = clause.substring(m.start(), end);
-        if (NEAR_PAYEE.matcher(tail).find()) {
-          log.info(
-              "[REFERENT] EN ordinal parsed: ord={} → index={} clause=\"{}\"",
-              ord,
-              idx,
-              clause.substring(0, Math.min(clause.length(), 60)));
-          return new ReferentResult(
-              Kind.REFERENT_INDEX, idx, clause.substring(m.start(), m.end()), clause, hasIntent);
-        }
+      // Newest utterance that mentions an ordinal decides. Negated mentions are already excluded
+      // by affirmed(); keep a defensive filter in case a caller passes raw text.
+      List<Candidate> affirmative = candidates.stream().filter(c -> !c.negated()).toList();
+      if (affirmative.isEmpty()) {
+        log.info("[REFERENT] only negated ordinal mentions found; refusing to auto-select");
+        return new ReferentResult(Kind.UNRESOLVED, null, null, utterance, hasIntent);
       }
+      java.util.Set<Integer> distinct =
+          affirmative.stream().map(Candidate::index).collect(java.util.stream.Collectors.toSet());
+      if (distinct.size() > 1) {
+        log.info(
+            "[REFERENT] conflicting ordinal mentions {} — asking customer to clarify", distinct);
+        return new ReferentResult(Kind.UNRESOLVED, null, null, utterance, hasIntent);
+      }
+      Candidate chosen = affirmative.get(affirmative.size() - 1); // last mention in the clause
+      log.info(
+          "[REFERENT] resolved index={} from clause=\"{}\"",
+          chosen.index(),
+          chosen.clause().substring(0, Math.min(chosen.clause().length(), 60)));
+      return new ReferentResult(
+          Kind.REFERENT_INDEX, chosen.index(), chosen.referentText(), chosen.clause(), hasIntent);
     }
 
     return new ReferentResult(Kind.UNRESOLVED, null, null, null, hasIntent);
+  }
+
+  /** Every ordinal mention in one utterance, tagged with whether its clause was negated. */
+  private List<Candidate> candidatesIn(String utterance) {
+    List<Candidate> out = new java.util.ArrayList<>();
+    for (String raw : CLAUSE_SPLIT.split(utterance)) {
+      String clause = raw.strip();
+      if (clause.isEmpty()) continue;
+      boolean negated = NEGATION.matcher(clause).find();
+      Matcher cn = CN_ORDINAL.matcher(clause);
+      while (cn.find()) {
+        int idx = parseCnOrdinal(cn.group("ord"));
+        if (idx < 0) continue;
+        if (!nearPayee(clause, cn.start(), cn.end())) continue;
+        out.add(new Candidate(idx, clause.substring(cn.start(), cn.end()), clause, negated));
+      }
+      Matcher en = EN_ORDINAL.matcher(clause);
+      while (en.find()) {
+        int idx = parseEnOrdinal(en.group("ord").toLowerCase(Locale.ROOT));
+        if (idx < 0) continue;
+        if (!nearPayee(clause, en.start(), en.end())) continue;
+        out.add(new Candidate(idx, clause.substring(en.start(), en.end()), clause, negated));
+      }
+    }
+    return out;
+  }
+
+  private static boolean nearPayee(String clause, int start, int end) {
+    return NEAR_PAYEE.matcher(clause.substring(start, Math.min(clause.length(), end + 15))).find()
+        || NEAR_PAYEE.matcher(clause.substring(0, Math.min(clause.length(), start))).find();
   }
 
   /** 一→0, 二→1, ... 十→9, 十一→10, 1→0, 2→1, ... 0-based. Returns -1 on failure. */

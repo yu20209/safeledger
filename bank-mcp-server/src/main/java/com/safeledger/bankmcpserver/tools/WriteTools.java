@@ -9,7 +9,6 @@ import com.safeledger.bankmcpserver.bank.BankApiException;
 import com.safeledger.bankmcpserver.bank.BankClient;
 import com.safeledger.bankmcpserver.bank.BankModels;
 import com.safeledger.bankmcpserver.business.BusinessRepository;
-import com.safeledger.bankmcpserver.business.BusinessState;
 import com.safeledger.bankmcpserver.business.ToolSnapshot;
 import com.safeledger.bankmcpserver.config.SafeLedgerProperties;
 import com.safeledger.bankmcpserver.identity.CallerIdentity;
@@ -339,20 +338,9 @@ public class WriteTools {
             boundSnapshotId = snap.id();
           }
 
-          // 3. Auto-persist BusinessState so later turns, confirm, and concurrent checks can read
-          // the exact parameters we bound just now.
-          upsertBusinessState(
-              caller,
-              "TRANSFER",
-              accountId,
-              payee,
-              value,
-              null, // cardId — not transfer
-              null, // transactionId
-              boundIndex,
-              boundSnapshotId,
-              boundReferentText,
-              "PARAMS_READY");
+          // NOTE: BusinessState is written AFTER the PendingAction exists, inside createPending(),
+          // so the state can reference the exact action id in the same transaction. Writing it here
+          // (before the action existed) was the reason state.pendingActionId was always null/stale.
 
           BigDecimal available = balance.balance();
 
@@ -381,6 +369,19 @@ public class WriteTools {
                   + ").";
           // Under the same lock as Confirm: a Confirm of the transfer this one replaces either
           // lands before the limit check (and is counted) or after the supersede (and is refused).
+          // Snapshot the bound values into an effectively-final draft before the lock lambda, so
+          // the closure captures stable values.
+          final BusinessRepository.Draft stateDraft =
+              new BusinessRepository.Draft(
+                  "TRANSFER",
+                  accountId,
+                  payee,
+                  value,
+                  null,
+                  null,
+                  boundIndex,
+                  boundSnapshotId,
+                  boundReferentText);
           return actions.underCustomerLock(
               caller,
               () -> {
@@ -390,7 +391,13 @@ public class WriteTools {
                       "INSUFFICIENT_FUNDS", "The account balance is too low for this transfer.");
                 }
                 return pending(
-                    caller, "request_transfer", stored, summary, value, List.of(target.name()));
+                    caller,
+                    "request_transfer",
+                    stored,
+                    summary,
+                    value,
+                    List.of(target.name()),
+                    stateDraft);
               });
         });
   }
@@ -403,8 +410,19 @@ public class WriteTools {
       String summary,
       BigDecimal amount,
       List<String> freeText) {
+    return pending(caller, tool, stored, summary, amount, freeText, null);
+  }
+
+  private PendingView pending(
+      CallerIdentity caller,
+      String tool,
+      Map<String, Object> stored,
+      String summary,
+      BigDecimal amount,
+      List<String> freeText,
+      BusinessRepository.Draft stateDraft) {
     return actions.underCustomerLock(
-        caller, () -> createPending(caller, tool, stored, summary, amount, freeText));
+        caller, () -> createPending(caller, tool, stored, summary, amount, freeText, stateDraft));
   }
 
   private PendingView createPending(
@@ -413,7 +431,8 @@ public class WriteTools {
       Map<String, Object> stored,
       String summary,
       BigDecimal amount,
-      List<String> freeText) {
+      List<String> freeText,
+      BusinessRepository.Draft stateDraft) {
     Instant now = Instant.now();
     if (actions.hasOpenDuplicate(caller, tool, stored, now)) {
       throw new ToolError(
@@ -425,6 +444,28 @@ public class WriteTools {
     List<String> flags =
         freeText.stream().flatMap(text -> detector.scan(text).stream()).distinct().toList();
     PendingAction action = actions.create(caller, tool, stored, summary, amount, now);
+    // Link the bound business parameters to the action we just created, inside the same
+    // transaction. A failure here throws and rolls the action insert back, so we never leave an
+    // action with no owning BusinessState (or a state pointing at the wrong action).
+    if (stateDraft != null) {
+      try {
+        int stateVersion =
+            businessRepo.linkPendingAction(
+                caller.customerId(), caller.sessionId(), stateDraft, action.id(), now);
+        // Stamp the reverse link on the action so Confirm can verify ownership by id + version.
+        businessRepo
+            .find(caller.customerId(), caller.sessionId())
+            .ifPresent(s -> businessRepo.linkActionToState(action.id(), s.id(), stateVersion));
+      } catch (RuntimeException e) {
+        log.warn(
+            "[BusinessState] link failed for action {} — rolling back this request: {}",
+            action.id(),
+            e.getMessage());
+        throw new ToolError(
+            "BUSINESS_STATE_UNAVAILABLE",
+            "The request could not be recorded safely and was not created. Please try again.");
+      }
+    }
     // A new transfer is taken as a correction: an older card for a transfer must not stay live.
     List<String> replaced =
         "request_transfer".equals(tool)
@@ -457,51 +498,5 @@ public class WriteTools {
 
   private static String clip(String text, int max) {
     return text.length() <= max ? text : text.substring(0, max - 3) + "...";
-  }
-
-  private void upsertBusinessState(
-      CallerIdentity caller,
-      String intent,
-      UUID fromAccountId,
-      UUID payeeId,
-      BigDecimal amount,
-      UUID cardId,
-      UUID transactionId,
-      Integer payeeIndex,
-      UUID payeeSnapshotId,
-      String referentText,
-      String status) {
-    try {
-      Instant now = Instant.now();
-      BusinessState existing =
-          businessRepo.find(caller.customerId(), caller.sessionId()).orElse(null);
-      UUID id = existing != null ? existing.id() : UUID.randomUUID();
-      int version = existing != null ? existing.version() : 0;
-      BusinessState s =
-          new BusinessState(
-              id,
-              caller.customerId(),
-              caller.sessionId(),
-              intent,
-              fromAccountId,
-              payeeId,
-              amount,
-              cardId,
-              transactionId,
-              payeeIndex,
-              payeeSnapshotId,
-              referentText,
-              status,
-              version,
-              existing != null ? existing.pendingActionId() : null,
-              existing != null ? existing.createdAt() : now,
-              now);
-      businessRepo.upsert(s);
-    } catch (Exception e) {
-      // BusinessState writes are never the reason a transfer fails — it is an observability layer
-      // on top of the core safety checks. Log and continue so a transient DB issue doesn't block
-      // the real purpose of this tool.
-      log.warn("[BusinessState] upsert failed for transfer: {}", e.getMessage());
-    }
   }
 }

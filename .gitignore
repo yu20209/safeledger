@@ -4,6 +4,11 @@ target/
 *.jar
 !.mvn/wrapper/maven-wrapper.jar
 
+# Node dependencies (installed by scripts/*.js helpers, never part of the source tree)
+node_modules/
+npm-debug.log*
+yarn-error.log*
+
 # Local secrets — NEVER commit
 .env.local
 *.local
