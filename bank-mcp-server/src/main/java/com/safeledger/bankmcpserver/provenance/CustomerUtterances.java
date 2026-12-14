@@ -1,7 +1,10 @@
 package com.safeledger.bankmcpserver.provenance;
 
 import com.safeledger.bankmcpserver.identity.CallerIdentity;
+import java.sql.Timestamp;
+import java.time.Instant;
 import java.util.List;
+import java.util.Optional;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Repository;
 
@@ -34,5 +37,22 @@ public class CustomerUtterances {
         caller.customerId(),
         caller.sessionId(),
         RECENT);
+  }
+
+  /**
+   * When the customer last spoke. A snapshot created after this moment cannot be the list the
+   * customer was looking at when they said "the third payee".
+   */
+  public Optional<Instant> latestAt(CallerIdentity caller) {
+    return jdbc
+        .queryForList(
+            "select created_at from customer_utterance where customer_id = ? and session_id = ?"
+                + " order by id desc limit 1",
+            Timestamp.class,
+            caller.customerId(),
+            caller.sessionId())
+        .stream()
+        .findFirst()
+        .map(Timestamp::toInstant);
   }
 }

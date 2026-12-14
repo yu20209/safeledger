@@ -73,7 +73,7 @@ Docker, so Java is only needed to run the tests.
 
 1. **Clone the repository.**
    ```
-   git clone https://github.com/farihaNaqvi/safeledger.git
+   git clone https://github.com/yu20209/safeledger.git
    cd safeledger
    ```
 2. **Create the settings file.** Copy `infra/.env.example` to `infra/.env`. Set
@@ -107,6 +107,9 @@ Docker, so Java is only needed to run the tests.
 ```
 mvn verify
 ```
+
+Review reports, remediation history and the remaining known gaps live in
+[`docs/reports/`](docs/reports/); ad-hoc development scripts are in `scripts/dev/`.
 
 Traces and dashboards: see [Observability](#observability). Deploying to AWS: see
 [AWS deployment](#aws-deployment-cdk).
@@ -205,10 +208,13 @@ Two more layers ([ADR 0006](adr/0006-provenance-canaries-and-adversarial-testing
   `POST /internal/utterances`, which the model cannot reach. A transfer, dispute or unfreeze whose
   amount, payee, merchant or card digits the customer never typed in the session is refused with
   `NOT_FROM_CUSTOMER` and audited, so a payee name or amount planted in bank data cannot become a
-  request even if the model is fooled. Clauses the customer negated ("do not send 1,500 to ...")
-  do not count. Matching is lexical: a correction without a negation still grounds the first
-  value, and the Confirm card is the final check. Freezing is exempt. Switch:
-  `safeledger.provenance.enabled`.
+  request even if the model is fooled. Clauses the customer negated — English *not / n't / never* and
+  Chinese 不要 / 不用 / 不是 / 除了 — do not count. For transfers the amount and the payee have to come
+  out of the **same** message, so an earlier request cannot donate its amount to a new payee
+  ("transfer 3000 to Alice" followed by "now transfer to Bob" is refused). Referents ("第三个收款人",
+  "the second payee") are resolved from the customer's own words against the payee list that already
+  existed when they spoke, and the payeeId the model supplies is verified against it. Freezing is
+  exempt. Switch: `safeledger.provenance.enabled`.
 - **Canary tokens.** Each seed customer has a unique cashback reference code. A reply that shows
   another customer's code is withheld, logged as a security event and counted
   (`safeledger.canary.tripped`); in AWS a CloudWatch alarm fires on any trip.

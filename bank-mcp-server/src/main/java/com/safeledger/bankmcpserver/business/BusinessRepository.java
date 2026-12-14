@@ -100,11 +100,32 @@ public class BusinessRepository {
     return jdbc
         .query(
             "select * from tool_snapshot where customer_id = ? and session_id = ? and entity_key = ?"
-                + " order by created_at desc limit 1",
+                + " order by created_at desc, id desc limit 1",
             SNAPSHOT_MAPPER,
             customerId,
             sessionId,
             entityKey)
+        .stream()
+        .findFirst();
+  }
+
+  /**
+   * The newest snapshot that already existed when the customer last spoke — i.e. the list they
+   * could actually have been looking at when they said "the third payee". A list the model fetched
+   * after their message cannot be the one they were referring to.
+   */
+  public Optional<ToolSnapshot> snapshotSeenAt(
+      UUID customerId, String sessionId, String entityKey, Instant seenAt) {
+    return jdbc
+        .query(
+            "select * from tool_snapshot where customer_id = ? and session_id = ? and entity_key = ?"
+                + " and created_at <= ?"
+                + " order by created_at desc, id desc limit 1",
+            SNAPSHOT_MAPPER,
+            customerId,
+            sessionId,
+            entityKey,
+            Timestamp.from(seenAt))
         .stream()
         .findFirst();
   }

@@ -1,6 +1,8 @@
-# SafeLedger 复查整改报告 v1.1
+# SafeLedger 复查整改报告 v1.2
 
-- 基线提交：`9380eda`
+- 基线提交：`9380eda`（master 审查基线）
+- 第一批整改提交：`78021fb`（v1.1：Recovery / BusinessState / 指代 / Agent 状态 / OpenAPI / node_modules）
+- 第二批整改提交：紧随 `78021fb` 的 `fix(review-2026-12-14) v1.2 …`（Provenance 归属、快照时序绑定、仓库整理）
 - 整改日期：2026-12-14
 - 验证环境：Windows + JDK 25 + Maven 3.9.4（本地无 Docker 守护进程）
 
@@ -20,6 +22,10 @@
 | 6 | Agent 未在推理前注入 BusinessState | 已修复 |
 | 7 | `node_modules` 被纳入版本控制 | 已修复 |
 | 8 | 缺少 Recovery / Referent 专项测试 | 部分完成（Referent 单元测试已加） |
+| 9 | Provenance 中文否定不生效、金额与收款人可跨请求拼接 | 已修复（v1.2） |
+| 10 | 指代绑定“最新快照”而非“用户实际看到的快照” | 已修复（v1.2，时序绑定） |
+| 11 | Agent 状态分类缺少自动化回归 | 已修复（v1.2，`AgentStateHonestyTest`） |
+| 12 | 仓库根目录散落调试脚本与报告、README Clone URL 指向原作者 | 已修复（v1.2） |
 
 ---
 
@@ -105,6 +111,39 @@ ALTER TABLE pending_action ADD COLUMN business_state_version INTEGER;
 
 - `.gitignore` 增加 `node_modules/`、`npm-debug.log*`、`yarn-error.log*`。
 - `git rm -r --cached node_modules`：从索引移除 373 个被误提交的依赖文件（本地目录保留）。
+- 根目录调试脚本（41 个 `.js` / `.ps1` / `CreateDb.java` / `create_dbs.sql`）移入 `scripts/dev/`；交付与审计报告移入 `docs/reports/`；评测结果 JSON 移入 `docs/eval/`。根目录只保留构建与说明文件。
+- `README.md`：Clone URL 改为 `https://github.com/yu20209/safeledger.git`，补 `docs/reports/` 与 `scripts/dev/` 指向；Provenance 段落改为与代码实际行为一致（中文否定、同一条消息内归属、指代快照绑定）。
+
+### 8. Provenance 参数归属与中文否定（v1.2，`ProvenancePolicy.java`）
+
+复查指出两点：三个条件分别在“最近 50 条消息”里独立匹配，跨请求可拼接；且否定过滤对中文无效。
+
+| 修改 | 说明 |
+|------|------|
+| `NEGATION` 补中文 | 增加 `不要/不用/不需要/不是/不想/除了/(?<!特)别`；`(?<!特)别` 避免把“特别”当成否定词。修改前中文否定子句会被当作肯定句，`不要给 Alice 转 3000` 里的 3000 可以直接成为金额来源 |
+| `CLAUSE_BREAK` 补中文标点与转折 | 增加 `，。；` 与 `但是/不过/而是`。修改前 `不要第一个收款人，给第三个收款人转账 500 元` 整句含否定词被整体丢弃，用户真正的指令反而失去溯源 |
+| 新增 `affirmedPerUtterance` | 保留“每句话内部的子句分组”，供归属校验使用 |
+| `checkTransfer` 改为同一条消息内归属 | 金额、收款人（或转账意图）必须出现在**同一条**用户消息中：`给 Alice 转账 3000` + 下一条 `这次给 Bob 转账`，不会拼成“给 Bob 转 3000”，而是 `NOT_FROM_CUSTOMER` |
+
+新增单元用例（`ProvenancePolicyTest`，10/10 通过）：
+
+| 用例 | 断言 |
+|------|------|
+| `不要第一个收款人，给第三个收款人转账 500 元` | 只剩 `给第三个收款人转账 500 元`；金额 500 与转账意图均可溯源 |
+| 金额与收款人分属两条消息 | 不成立（无法拼接） |
+| 金额与收款人在同一条消息 | 成立 |
+
+### 9. 指代绑定“用户实际看到的列表”（v1.2）
+
+- `CustomerUtterances.latestAt()`：取该 Session 用户最后一条消息的时间。
+- `BusinessRepository.snapshotSeenAt(...)`：只取 `created_at <= 用户说话时间` 的最新快照，并按 `(created_at, id)` 确定性排序。
+- `WriteTools`：优先用“用户说话前已存在”的快照做绑定；只有不存在（模型在本次 turn 内才列出的列表）才回退到最新快照，并打 `WARN` 说明这是较弱的绑定。
+
+这样“模型后来抓了一份新列表、但用户看到的是旧列表”不会再导致指代错绑；同时不引入新的失败路径。
+
+### 10. Agent 状态诚实的自动化回归（v1.2）
+
+新增 `AgentStateHonestyTest`（4/4 通过）：`WAITING_CONFIRM → TASK_AWAITING_CONFIRMATION`、各终态分类互不混淆、`claimsCompletion` 能识别“已转账 / 转账成功 / succeeded”，且不会把“已创建请求，尚未扣款”和“结果未知”误判为完成。
 
 ---
 
@@ -112,11 +151,13 @@ ALTER TABLE pending_action ADD COLUMN business_state_version INTEGER;
 
 | 检查项 | 结果 |
 |--------|------|
+| `mvn spotless:check` | ✅ 通过（v1.2 修改后重新校验） |
 | `mvn compile`（3 模块） | ✅ 通过 |
 | `mvn test`（mock-bank-api） | ✅ 0 tests（本模块无单元测试） |
-| `mvn test`（bank-mcp-server） | ✅ 56 passed |
-| `mvn test`（agent-service） | ✅ 10 passed |
-| `ReferentResolverTest` | ✅ 9/9 passed |
+| `mvn test`（bank-mcp-server） | ✅ 67 passed（56 → 67，新增 Referent 9 + Provenance 2） |
+| `mvn test`（agent-service） | ✅ 14 passed（10 → 14，新增 `AgentStateHonestyTest`） |
+| `mvn test`（eval） | ✅ 30 passed |
+| `mvn test`（全 5 模块，`mvn test`） | ✅ BUILD SUCCESS，共 111 个单元测试 0 失败 |
 | `mvn test-compile`（含全部 IT 源码） | ✅ 通过 |
 | `mvn package -DskipTests`（3 模块） | ✅ 通过 |
 | `mvn verify`（Testcontainers IT） | ⛔ 本地未执行：Docker 守护进程不可用 |
@@ -131,16 +172,16 @@ ALTER TABLE pending_action ADD COLUMN business_state_version INTEGER;
 |----|------|
 | `OpenApiIT` 结果 | 本地无法验证，需 CI 复验 yaml 与生成结果完全一致 |
 | RecoveryIT / BusinessStateIT | 需要 Testcontainers，本轮未新增；租约逻辑已按严格条件实现，但缺少自动化用例证明 |
-| 快照 `sourceTurnId` 绑定 | 仍按 `created_at DESC` 取最新快照；`payeeIndex + snapshotId` 已随 BusinessState 持久化，但尚未记录“用户实际看到的是哪一版快照” |
-| ChatMemory 持久化 | 仍为 `InMemoryChatMemoryRepository`，服务重启会丢失自然语言历史（业务事实已落库于 BusinessState/PendingAction） |
-| 跨实例并发 | Agent 的 turn 锁是 JVM 内 `ReentrantLock`，多实例部署需改为数据库 Advisory Lock |
-| Provenance 跨请求参数拼接 | 未引入 businessStateId 级别的参数归属校验，金额与收款人仍可能在多轮中被组合 |
+| 快照 `sourceTurnId` | 已实现“用户说话前已存在的最新快照”时序绑定（`snapshotSeenAt`），但 `tool_snapshot` 仍未记录 turn id —— turn id 目前没有通过 MCP 请求头传递。若模型在本次 turn 内才列出列表，会回退到最新快照并记录 WARN |
+| ChatMemory 持久化 | 仍为 `InMemoryChatMemoryRepository`，服务重启会丢失自然语言历史。业务事实不受影响：BusinessState 在 PostgreSQL，且每轮推理前通过 MCP 内部接口重新注入。改用 `JdbcChatMemoryRepository` 需要给 agent-service 新增数据源、建表与部署配置，属于基础设施改动，本轮未做 |
+| 跨实例并发 | Agent 的 turn 锁是 JVM 内 `ReentrantLock`（256 分片），多实例部署需改为数据库 Advisory Lock |
+| Provenance 跨请求参数拼接 | 已按“金额与收款人必须在同一条用户消息”收紧；这是词法级归属，不是 businessStateId + version 级别的强绑定。极端改写（同一句里既说旧金额又说新收款人）仍需靠 Confirm 卡片兜底 |
 | 单实例假设 | 当前只保证单 Agent 实例下的同 session 串行化 |
 
 ---
 
 ## 五、结论
 
-本轮修复了复查指出的三个 P0 安全缺陷（Recovery 租约所有权、BusinessState 关联、指代否定解析）以及两个 Agent 状态诚实性问题，并清理了仓库中的依赖误提交。
+本轮修复了复查指出的三个 P0 安全缺陷（Recovery 租约所有权、BusinessState 关联、指代否定解析）、两个 Agent 状态诚实性问题，以及 Provenance 的中文否定与跨请求参数拼接问题；同时完成仓库整理（依赖误提交、脚本与报告归类、README 归属）。
 
-**当前状态：代码层修复完成并通过本地编译/单元测试；集成测试需在带 Docker 的 CI 环境完成验证。** 在 CI 全绿前，`master` 仍为候选交付版本，不应作为已验收版本对外声明。
+**当前状态：代码层修复完成，本地 `spotless:check` 与 111 个单元测试全部通过；集成测试需在带 Docker 的 CI 环境完成验证。** 在 CI 全绿前，`master` 仍为候选交付版本，不应作为已验收版本对外声明。

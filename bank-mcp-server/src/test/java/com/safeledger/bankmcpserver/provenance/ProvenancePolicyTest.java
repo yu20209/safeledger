@@ -111,6 +111,43 @@ class ProvenancePolicyTest {
     // 不管 payee 是哪个，只要有转账意图 + 金额就通过
   }
 
+  @Test
+  void chineseNegationAndCorrectionKeepOnlyTheAffirmedClause() {
+    // 用户先否定第一个收款人，再选择第三个 —— 真话必须保留下来。
+    List<String> said = ProvenancePolicy.affirmed(List.of("不要第一个收款人，给第三个收款人转账 500 元"));
+
+    assertThat(said).containsExactly("给第三个收款人转账 500 元");
+    assertThat(ProvenancePolicy.mentionsAmount(said, amount("500"))).isTrue();
+    assertThat(ProvenancePolicy.hasPayeeIntent(said)).isTrue();
+  }
+
+  @Test
+  void amountAndPayeeMustComeFromTheSameMessage() {
+    // 第一轮说金额，第二轮说收款人：两个参数不允许被拼成同一笔新请求。
+    List<List<String>> twoTurns =
+        ProvenancePolicy.affirmedPerUtterance(List.of("这次给 Alice Example 转账", "我要转 3000 元"));
+
+    assertThat(
+            twoTurns.stream()
+                .anyMatch(
+                    c ->
+                        ProvenancePolicy.mentionsAmount(c, amount("3000"))
+                            && ProvenancePolicy.mentionsName(c, "Alice Example")))
+        .isFalse();
+
+    // 同一条消息里同时说了金额和收款人 —— 可以溯源。
+    List<List<String>> oneTurn =
+        ProvenancePolicy.affirmedPerUtterance(List.of("给 Alice Example 转账 3000 元"));
+
+    assertThat(
+            oneTurn.stream()
+                .anyMatch(
+                    c ->
+                        ProvenancePolicy.mentionsAmount(c, amount("3000"))
+                            && ProvenancePolicy.mentionsName(c, "Alice Example")))
+        .isTrue();
+  }
+
   private static BigDecimal amount(String value) {
     return new BigDecimal(value);
   }

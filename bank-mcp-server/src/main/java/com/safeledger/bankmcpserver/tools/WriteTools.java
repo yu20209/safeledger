@@ -14,6 +14,7 @@ import com.safeledger.bankmcpserver.config.SafeLedgerProperties;
 import com.safeledger.bankmcpserver.identity.CallerIdentity;
 import com.safeledger.bankmcpserver.injection.InjectionDetector;
 import com.safeledger.bankmcpserver.policy.LimitService;
+import com.safeledger.bankmcpserver.provenance.CustomerUtterances;
 import com.safeledger.bankmcpserver.provenance.ProvenancePolicy;
 import com.safeledger.bankmcpserver.provenance.ReferentResolver;
 import com.safeledger.bankmcpserver.provenance.ReferentResolver.ReferentResult;
@@ -80,6 +81,7 @@ public class WriteTools {
   private final SafeLedgerProperties properties;
   private final ReferentResolver referentResolver;
   private final BusinessRepository businessRepo;
+  private final CustomerUtterances utterances;
 
   public WriteTools(
       ToolRunner runner,
@@ -91,7 +93,8 @@ public class WriteTools {
       ProvenancePolicy provenance,
       SafeLedgerProperties properties,
       ReferentResolver referentResolver,
-      BusinessRepository businessRepo) {
+      BusinessRepository businessRepo,
+      CustomerUtterances utterances) {
     this.runner = runner;
     this.bank = bank;
     this.actions = actions;
@@ -102,6 +105,7 @@ public class WriteTools {
     this.properties = properties;
     this.referentResolver = referentResolver;
     this.businessRepo = businessRepo;
+    this.utterances = utterances;
   }
 
   @McpTool(
@@ -283,9 +287,25 @@ public class WriteTools {
           String boundReferentText = referent.referentText();
 
           if (referent.kind() == ReferentResolver.Kind.REFERENT_INDEX && referent.index() != null) {
-            // 2. Pull the latest payee snapshot the customer actually saw.
+            // 2. Pull the payee snapshot the customer could actually have been looking at: the
+            // newest list that already existed when they typed their message. A list the model
+            // fetched afterwards is not something the customer has seen, so it cannot back a
+            // referent. Only when no such list exists (the model listed payees in this very turn)
+            // do we fall back to the newest snapshot, and we log that weaker binding.
+            Instant seenAt = utterances.latestAt(caller).orElseGet(Instant::now);
+            var seen =
+                businessRepo.snapshotSeenAt(
+                    caller.customerId(), caller.sessionId(), "payee", seenAt);
             var snapOpt =
-                businessRepo.latestSnapshot(caller.customerId(), caller.sessionId(), "payee");
+                seen.isPresent()
+                    ? seen
+                    : businessRepo.latestSnapshot(caller.customerId(), caller.sessionId(), "payee");
+            if (seen.isEmpty() && snapOpt.isPresent()) {
+              log.warn(
+                  "[BusinessState] no payee list predates the customer's message; falling back to"
+                      + " the newest snapshot session={}",
+                  caller.sessionId());
+            }
             if (snapOpt.isEmpty()) {
               // The customer used a referent ("第一个收款人") but there is no payee snapshot to bind
               // against. Without a snapshot we cannot independently verify which payee the referent

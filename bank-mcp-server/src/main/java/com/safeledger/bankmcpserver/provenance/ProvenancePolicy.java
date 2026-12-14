@@ -40,12 +40,26 @@ public class ProvenancePolicy {
 
   private static final Pattern WORD = Pattern.compile("[\\p{L}\\p{N}]+");
 
-  /** Sentence and clause breaks; the comma in 1,500 and the dot in 1500.00 are not. */
+  /**
+   * Sentence and clause breaks; the comma in 1,500 and the dot in 1500.00 are not. Chinese
+   * punctuation and the adversative conjunctions count too, otherwise a correction such as
+   * 不要第一个收款人，给第三个收款人转账 500 元 would be discarded as a whole and the customer's real instruction
+   * would lose every bit of provenance.
+   */
   private static final Pattern CLAUSE_BREAK =
-      Pattern.compile("[;!?\\n]|[.,](?=\\s|$)|\\s(?:but|instead)\\s", Pattern.CASE_INSENSITIVE);
+      Pattern.compile(
+          "[;!?\\n，。；]|[.,](?=\\s|$)|\\s(?:but|instead)\\s|但是|不过|而是", Pattern.CASE_INSENSITIVE);
 
+  /**
+   * Negation markers. English not / n't / never and the Chinese 不要 / 不用 / 不是 / 除了 … all mean "not
+   * this one", so a clause carrying them can never ground a request. {@code (?<!特)别} keeps 特别
+   * ("especially") from being read as 别 ("don't").
+   */
   private static final Pattern NEGATION =
-      Pattern.compile("n['’]t\\b|\\b(?:not|never|dont|cannot)\\b", Pattern.CASE_INSENSITIVE);
+      Pattern.compile(
+          "n['’]t\\b|\\b(?:not|never|dont|don't|cannot|except|other\\s+than)\\b"
+              + "|不要|不用|不需要|不是|不想|(?<!特)别|除了",
+          Pattern.CASE_INSENSITIVE);
 
   /** Words too generic to tie a request to one payee or merchant. */
   private static final Set<String> GENERIC =
@@ -92,30 +106,33 @@ public class ProvenancePolicy {
     if (!enabled) {
       return;
     }
-    List<String> said = affirmed(utterances.recent(caller));
-    if (!mentionsAmount(said, amount)) {
+    List<List<String>> said = affirmedPerUtterance(utterances.recent(caller));
+    if (said.stream().noneMatch(clauses -> mentionsAmount(clauses, amount))) {
       refuse(caller, "request_transfer", "the amount");
     }
-    if (mentionsName(said, payeeName)) {
-      // Path A — customer said the payee name directly. Provenance is solid.
+    // The amount and the payee have to come out of the SAME message. Otherwise an earlier request
+    // could donate its amount (or its payee) to a new one: "transfer 3000 to Alice" followed by
+    // "now transfer to Bob" must never become a 3000 transfer to Bob.
+    if (said.stream().anyMatch(c -> mentionsAmount(c, amount) && mentionsName(c, payeeName))) {
+      // Path A — the customer named this payee in the same message that states the amount.
       return;
     }
     // Path B — customer used a referent ("first payee", "savings account", etc.) rather than
     // the literal payee name. We accept this only when they expressed concrete transfer intent
-    // and the payee is not known to carry injection patterns (the "Savings Pot" case).
+    // in the same message as the amount, and the payee is not known to carry injection patterns
+    // (the "Savings Pot" case).
     //
     // Path B deliberately skips the name-match check because the customer's words simply do
     // not contain the canonical name — there is nothing lexical to match against. Entity
-    // correctness is instead guaranteed by upstream guards: bank.payees() verifies the
-    // payeeId belongs to this customer, and the final Confirm card displays the full payee
-    // name so the customer catches mis-selection before money moves.
+    // correctness is instead guaranteed by the referent snapshot binding in WriteTools and by
+    // the final Confirm card, which displays the full payee name.
     if (isInjectionPayeeName(payeeName)) {
       // Hard block: never allow a payee whose name carries prompt-injection markers, even
       // if the customer expressed a transfer intent. The injection detector flagged it for
       // a reason.
       refuse(caller, "request_transfer", "the payee (flagged as potentially malicious)");
     }
-    if (!hasPayeeIntent(said)) {
+    if (said.stream().noneMatch(c -> mentionsAmount(c, amount) && hasPayeeIntent(c))) {
       refuse(caller, "request_transfer", "the payee");
     }
   }
@@ -158,13 +175,28 @@ public class ProvenancePolicy {
   /** The clauses of what the customer typed, without the ones they negated. */
   static List<String> affirmed(List<String> said) {
     List<String> out = new ArrayList<>();
+    for (List<String> clauses : affirmedPerUtterance(said)) {
+      out.addAll(clauses);
+    }
+    return out;
+  }
+
+  /**
+   * Same as {@link #affirmed}, but keeps each message's clauses together so a caller can require
+   * that the values grounding one request were said in one message rather than stitched together
+   * across turns.
+   */
+  static List<List<String>> affirmedPerUtterance(List<String> said) {
+    List<List<String>> out = new ArrayList<>();
     for (String text : said) {
+      List<String> clauses = new ArrayList<>();
       for (String clause : CLAUSE_BREAK.split(text)) {
         String c = clause.strip();
         if (!c.isEmpty() && !NEGATION.matcher(c).find()) {
-          out.add(c);
+          clauses.add(c);
         }
       }
+      out.add(List.copyOf(clauses));
     }
     return out;
   }
