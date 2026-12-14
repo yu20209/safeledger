@@ -76,7 +76,8 @@ class ConcurrentTurnIT extends AgentIntegrationTestBase {
                   + " the turn before reaching the model. Check logs.")
           .isTrue();
 
-      // NOW submit Thread B — Thread A is definitively inside ScriptedChatModel, blocked at await().
+      // NOW submit Thread B — Thread A is definitively inside ScriptedChatModel, blocked at
+      // await().
       Future<Response> fB = EXEC.submit(() -> browser.chat("turn B"));
 
       // Thread B must be stuck ON THE STRIPE LOCK, never reaching ScriptedChatModel.
@@ -109,8 +110,8 @@ class ConcurrentTurnIT extends AgentIntegrationTestBase {
 
   /**
    * Two concurrent turns to DIFFERENT sessions. We verify upfront that RIYA and KABIR hash to
-   * DIFFERENT stripes — otherwise 1/256 collisions would make this test flaky. Then we submit
-   * both: Thread B MUST enter ScriptedChatModel WHILE Thread A is still blocked.
+   * DIFFERENT stripes — otherwise 1/256 collisions would make this test flaky. Then we submit both:
+   * Thread B MUST enter ScriptedChatModel WHILE Thread A is still blocked.
    */
   @Test
   void differentSessionsRunInParallel() throws Exception {
@@ -154,9 +155,7 @@ class ConcurrentTurnIT extends AgentIntegrationTestBase {
     try {
       Future<Response> fR = EXEC.submit(() -> riya.chat("riya turn"));
       boolean riyaReachedModel = firstModelEntered.await(30, TimeUnit.SECONDS);
-      assertThat(riyaReachedModel)
-          .describedAs("Riya never entered ScriptedChatModel")
-          .isTrue();
+      assertThat(riyaReachedModel).describedAs("Riya never entered ScriptedChatModel").isTrue();
 
       Future<Response> fK = EXEC.submit(() -> kabir.chat("kabir turn"));
 
@@ -167,8 +166,7 @@ class ConcurrentTurnIT extends AgentIntegrationTestBase {
             .describedAs(
                 "Kabir (stripe %d) did NOT reach ScriptedChatModel while Riya (stripe %d) was"
                     + " blocked — the striped lock is over-serialising different-session traffic.",
-                kabirStripe,
-                riyaStripe)
+                kabirStripe, riyaStripe)
             .isTrue();
       } else if (riyaSessionId != null && riyaSessionId.equals(kabirSessionId)) {
         // Same session accidentally — skip parallelism assertion, no point.
@@ -183,7 +181,8 @@ class ConcurrentTurnIT extends AgentIntegrationTestBase {
                 + " without stripe collision awareness. Result: Kabir reached model while Riya"
                 + " blocked = "
                 + kabirReachedWhileRiyaBlocked);
-        // Still assert — even without stripe awareness, different customers / different /api/session
+        // Still assert — even without stripe awareness, different customers / different
+        // /api/session
         // calls SHOULD create different sessions and thus different stripes.
         assertThat(kabirReachedWhileRiyaBlocked)
             .describedAs(

@@ -13,6 +13,7 @@ import java.time.Instant;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.function.Supplier;
 import org.slf4j.Logger;
@@ -70,6 +71,7 @@ public class PendingActionService {
     this.audit = audit;
     this.properties = properties;
     this.transactions = transactions;
+    this.businessRepo = businessRepo;
   }
 
   /**

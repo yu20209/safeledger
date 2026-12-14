@@ -125,8 +125,8 @@ public abstract class AgentIntegrationTestBase {
 
     /**
      * Returns the sessionId that AgentService hashes for the striped {@code turnLocks} array.
-     * Populated lazily from the first {@code login()} response body ({"sessionId":"..."}).
-     * Falls back to the JSESSIONID cookie if the body was unusual — both should identify the same
+     * Populated lazily from the first {@code login()} response body ({"sessionId":"..."}). Falls
+     * back to the JSESSIONID cookie if the body was unusual — both should identify the same
      * session. Two Browsers with different sessionIds will hash to different stripes (usually;
      * 1/256 stripe collision is still possible with 256 stripes).
      */

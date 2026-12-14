@@ -112,6 +112,24 @@ public class InternalActionController {
                           + PendingActionService.NOTE_MAX
                           + " characters",
                       result.action().status()));
+      // Task 1.2: CANCELLED / SUPERSEDED are sentinel values from BusinessState-version gate
+      // inside confirm(). The action row itself is still PENDING or EXPIRED, but BusinessState
+      // says "user cancelled" or "newer request superseded this one". Either way, Confirm is denied
+      // with HTTP 409 so the client knows the request cannot be executed.
+      case CANCELLED ->
+          ResponseEntity.status(HttpStatus.CONFLICT)
+              .body(
+                  new Problem(
+                      "REQUEST_CANCELLED",
+                      "This request was cancelled before confirmation",
+                      result.action() == null ? null : result.action().status()));
+      case SUPERSEDED ->
+          ResponseEntity.status(HttpStatus.CONFLICT)
+              .body(
+                  new Problem(
+                      "REQUEST_SUPERSEDED",
+                      "This request was superseded by a newer one; confirm the latest instead",
+                      result.action() == null ? null : result.action().status()));
     };
   }
 
