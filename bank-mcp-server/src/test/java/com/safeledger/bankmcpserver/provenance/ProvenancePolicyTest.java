@@ -148,6 +148,53 @@ class ProvenancePolicyTest {
         .isTrue();
   }
 
+  @Test
+  void theModelCannotSwapInAPayeeTheCustomerNeverChose() {
+    // 用户说得很清楚：给 Alice 转 3000。模型却调用了 Bob 的 ID。
+    List<List<String>> said =
+        ProvenancePolicy.affirmedPerUtterance(List.of("给 Alice Smith 转账 3000 元"));
+
+    assertThat(ProvenancePolicy.transferGrounding(said, amount("3000"), "Bob Jones", false, null))
+        .isEqualTo(ProvenancePolicy.TransferGrounding.PAYEE_NOT_CHOSEN);
+    // 同一个用户原话里，Alice 是被明确选中的收款人。
+    assertThat(ProvenancePolicy.transferGrounding(said, amount("3000"), "Alice Smith", false, null))
+        .isEqualTo(ProvenancePolicy.TransferGrounding.GROUNDED);
+  }
+
+  @Test
+  void twoInstructionsInOneMessageDoNotShareTheirParameters() {
+    // 两个收款人各有各的金额：3000 属于 Alice，2000 属于 Bob。
+    List<List<String>> said =
+        ProvenancePolicy.affirmedPerUtterance(
+            List.of("给 Alice Smith 转 3000 元；给 Bob Jones 转 2000 元"));
+
+    assertThat(ProvenancePolicy.transferGrounding(said, amount("3000"), "Bob Jones", false, null))
+        .isEqualTo(ProvenancePolicy.TransferGrounding.PAYEE_NOT_CHOSEN);
+    assertThat(ProvenancePolicy.transferGrounding(said, amount("2000"), "Bob Jones", false, null))
+        .isEqualTo(ProvenancePolicy.TransferGrounding.GROUNDED);
+  }
+
+  @Test
+  void onlyAVerifiedReferentMayStandInForThePayeesName() {
+    List<List<String>> said = ProvenancePolicy.affirmedPerUtterance(List.of("给第三个收款人转账 500 元"));
+
+    // 指代经过快照验证，且与金额同在一个子句 —— 可以放行。
+    assertThat(ProvenancePolicy.transferGrounding(said, amount("500"), "Anyone", true, "第三个收款人"))
+        .isEqualTo(ProvenancePolicy.TransferGrounding.GROUNDED);
+    // 没有验证过的指代（例如模型自己编的收款人）不能放行。
+    assertThat(ProvenancePolicy.transferGrounding(said, amount("500"), "Anyone", false, null))
+        .isEqualTo(ProvenancePolicy.TransferGrounding.PAYEE_NOT_CHOSEN);
+  }
+
+  @Test
+  void aTransferNeedsAnAmountTheCustomerSaid() {
+    List<List<String>> said = ProvenancePolicy.affirmedPerUtterance(List.of("给 Alice Example 转账"));
+
+    assertThat(
+            ProvenancePolicy.transferGrounding(said, amount("3000"), "Alice Example", false, null))
+        .isEqualTo(ProvenancePolicy.TransferGrounding.AMOUNT_MISSING);
+  }
+
   private static BigDecimal amount(String value) {
     return new BigDecimal(value);
   }

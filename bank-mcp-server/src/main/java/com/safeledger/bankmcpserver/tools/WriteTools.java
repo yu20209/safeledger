@@ -276,53 +276,41 @@ public class WriteTools {
                           new ToolError(
                               "PAYEE_NOT_FOUND",
                               "That payee is not one of the customer's saved payees."));
-          provenance.checkTransfer(caller, value, target.name());
-
           // --- BusinessState trust-binding (T-1 + T-3) ---
           // 1. Resolve any referential expression ("first payee", "第二个收款人") from customer
-          // utterances.
+          // utterances. Provenance is checked *after* this: only a referent that we can resolve and
+          // bind may stand in for the customer naming the payee, so the model can never substitute
+          // a payee the customer did not choose.
           ReferentResult referent = referentResolver.resolvePayeeReferent(caller);
           Integer boundIndex = null;
           UUID boundSnapshotId = null;
           String boundReferentText = referent.referentText();
 
           if (referent.kind() == ReferentResolver.Kind.REFERENT_INDEX && referent.index() != null) {
-            // 2. Pull the payee snapshot the customer could actually have been looking at: the
-            // newest list that already existed when they typed their message. A list the model
-            // fetched afterwards is not something the customer has seen, so it cannot back a
-            // referent. Only when no such list exists (the model listed payees in this very turn)
-            // do we fall back to the newest snapshot, and we log that weaker binding.
+            // 2. Pull the payee list the customer could actually have been looking at: the newest
+            // list that already existed when they typed their message. A list the model fetched
+            // afterwards is not something the customer has seen, so there is no fallback to it —
+            // we refuse instead of guessing which payee the referent points at.
             Instant seenAt = utterances.latestAt(caller).orElseGet(Instant::now);
-            var seen =
+            var snapOpt =
                 businessRepo.snapshotSeenAt(
                     caller.customerId(), caller.sessionId(), "payee", seenAt);
-            var snapOpt =
-                seen.isPresent()
-                    ? seen
-                    : businessRepo.latestSnapshot(caller.customerId(), caller.sessionId(), "payee");
-            if (seen.isEmpty() && snapOpt.isPresent()) {
-              log.warn(
-                  "[BusinessState] no payee list predates the customer's message; falling back to"
-                      + " the newest snapshot session={}",
-                  caller.sessionId());
-            }
             if (snapOpt.isEmpty()) {
-              // The customer used a referent ("第一个收款人") but there is no payee snapshot to bind
-              // against. Without a snapshot we cannot independently verify which payee the referent
-              // points to. In this case we MUST NOT fall through to ProvenancePolicy path B — the
-              // intent-word-only fallback would allow the wrong payee (e.g. Savings Pot injection
-              // payee with transfer intent words) to slip through. Force a tool error that the
-              // model can relay: the customer needs to re-list their payees first.
+              // The customer used a referent ("第一个收款人") but there is no payee list that
+              // predates their message. Without one we cannot verify which payee they mean, and
+              // ProvenancePolicy will not accept bare transfer intent as a substitute.
               log.warn(
-                  "[BusinessState] referent={} but no payee snapshot for session={}",
+                  "[BusinessState] referent={} but no payee list predates the customer's message"
+                      + " session={}",
                   referent.referentText(),
                   caller.sessionId());
               throw new ToolError(
                   "SNAPSHOT_MISSING",
                   "The customer used \""
                       + referent.referentText()
-                      + "\" to select a payee, but there is no recent payee list to bind against."
-                      + " Ask them to list their payees first, or state the payee's full name directly.");
+                      + "\" but there is no payee list they have already seen to bind it to."
+                      + " Ask them to open their payees again first, or state the payee's full name"
+                      + " directly.");
             }
             ToolSnapshot snap = snapOpt.get();
             UUID[] ids = snap.entityIds();
@@ -357,6 +345,17 @@ public class WriteTools {
             boundIndex = effectiveIndex;
             boundSnapshotId = snap.id();
           }
+
+          // 3. Provenance, now that we know whether the customer chose a payee by referent. A
+          // verified referent (index + snapshot) is the ONLY thing that may stand in for the
+          // customer naming the payee; otherwise the payee's name must appear in the same clause as
+          // the amount.
+          provenance.checkTransfer(
+              caller,
+              value,
+              target.name(),
+              boundIndex != null && boundSnapshotId != null,
+              boundReferentText);
 
           // NOTE: BusinessState is written AFTER the PendingAction exists, inside createPending(),
           // so the state can reference the exact action id in the same transaction. Writing it here

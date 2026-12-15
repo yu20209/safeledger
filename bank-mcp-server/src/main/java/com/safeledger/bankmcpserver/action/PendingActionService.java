@@ -323,14 +323,7 @@ public class PendingActionService {
           e);
     }
     repository.markFinished(actionId, finalStatus, result, Instant.now());
-    // Mirror the terminal status onto the owning BusinessState (guarded by pending_action_id, so a
-    // late finish of an older action can never overwrite a newer one's state).
-    try {
-      businessRepo.syncActionStatus(
-          caller.customerId(), caller.sessionId(), actionId, finalStatus.name());
-    } catch (RuntimeException e) {
-      log.warn("BusinessState status sync failed for action={}: {}", actionId, e.getMessage());
-    }
+    syncState(actionId, finalStatus);
     if (finalStatus == PendingAction.Status.EXECUTED) {
       audit.action(
           AuditLog.EventType.ACTION_EXECUTED,
@@ -365,6 +358,9 @@ public class PendingActionService {
       return new CancelResult(false, null);
     }
     boolean cancelled = repository.markCancelled(actionId, caller.customerId());
+    if (cancelled) {
+      syncState(actionId, PendingAction.Status.CANCELLED);
+    }
     audit.action(
         cancelled ? AuditLog.EventType.ACTION_CANCELLED : AuditLog.EventType.ACTION_REJECTED,
         caller,
@@ -400,8 +396,33 @@ public class PendingActionService {
   /** Expires every overdue pending action and audits exactly the ones this call changed. */
   public int expireOverdue() {
     List<UUID> expired = repository.expireOverdue(Instant.now());
-    expired.forEach(audit::actionExpired);
+    expired.forEach(
+        id -> {
+          audit.actionExpired(id);
+          syncState(id, PendingAction.Status.EXPIRED);
+        });
     return expired.size();
+  }
+
+  /**
+   * Mirrors a terminal action status onto its BusinessState. Never throws: a failure here must not
+   * fail the money operation, and {@code BusinessRepository.findReconciled} heals the state from
+   * the action row on the next read — the action row is the source of truth.
+   */
+  private void syncState(UUID actionId, PendingAction.Status status) {
+    try {
+      int rows = businessRepo.syncStatusByActionId(actionId, status.name());
+      if (rows == 0) {
+        log.warn("BusinessState is not linked to action={} (status={})", actionId, status);
+      }
+    } catch (RuntimeException e) {
+      log.error(
+          "BusinessState sync failed for action={} status={}: {} — the next state read reconciles"
+              + " from the action row",
+          actionId,
+          status,
+          e.getMessage());
+    }
   }
 
   /**
@@ -523,6 +544,7 @@ public class PendingActionService {
           action.toolName(),
           action.id(),
           "retry_budget_exhausted→REVIEW_REQUIRED");
+      syncState(action.id(), PendingAction.Status.REVIEW_REQUIRED);
       log.warn(
           "Action moved to REVIEW_REQUIRED after {} retries (status={}): actionId={}",
           maxRetries,
@@ -589,6 +611,7 @@ public class PendingActionService {
               return false;
             }
             audit.actionRecoveredFromUnknown(action.id(), action.idempotencyKey());
+            syncState(action.id(), PendingAction.Status.EXECUTED);
             log.info(
                 "Recovered action to EXECUTED: actionId={} from={} updatedRows={}",
                 action.id(),
@@ -680,6 +703,7 @@ public class PendingActionService {
           action.toolName(),
           action.id(),
           PendingAction.Status.EXECUTED.name());
+      syncState(action.id(), PendingAction.Status.EXECUTED);
       log.info("Stale CONFIRMED re-executed successfully: actionId={}", action.id());
       return true;
     } catch (BankApiException e) {
@@ -698,6 +722,7 @@ public class PendingActionService {
                   "CONFIRMED_STALE_NO_BANK_RECORD"));
       repository.recoverUnknown(
           action.id(), claimToken, PendingAction.Status.FAILED, failJson, now);
+      syncState(action.id(), PendingAction.Status.FAILED);
       log.warn(
           "Stale CONFIRMED re-execution FAILED (bank rejected): actionId={} code={}",
           action.id(),

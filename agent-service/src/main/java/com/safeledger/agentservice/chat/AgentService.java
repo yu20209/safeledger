@@ -453,18 +453,20 @@ public class AgentService {
       if (reply == null || reply.isBlank()) {
         reply = UNFINISHED_REPLY;
       }
-      // Task 5: never let the model describe a non-final backend state as a completed transfer.
-      // The backend status is authoritative; the reply is rewritten to match it.
-      if ("TASK_AWAITING_CONFIRMATION".equals(stateCompletion) && claimsCompletion(reply)) {
-        log.warn("Model claimed completion while BusinessState=WAITING_CONFIRM — rewriting reply");
-        reply =
-            "I've created the transfer request, but nothing has been sent yet. Please press"
-                + " Confirm in the app to authorise it.";
-      } else if ("TASK_UNKNOWN_RESULT".equals(stateCompletion) && claimsCompletion(reply)) {
-        log.warn("Model claimed completion while BusinessState=UNKNOWN — rewriting reply");
-        reply =
-            "The last operation's result is not confirmed yet. I'm still verifying it — please"
-                + " don't repeat the transfer.";
+      // Task 5: the backend status is authoritative, for every state — not just the two that used
+      // to be special-cased. Each non-EXECUTED class has one deterministic sentence; a reply that
+      // claims completion is replaced outright, so a wording the keyword list misses cannot smuggle
+      // "done" past a state that is not done.
+      String statusReply = honestStatusReply(stateCompletion);
+      if (statusReply != null) {
+        if (claimsCompletion(reply)) {
+          log.warn(
+              "Model claimed completion while BusinessState={} — replacing the reply",
+              stateCompletion);
+          reply = statusReply;
+        } else if (!reply.contains(statusReply)) {
+          reply = reply + "\n\n" + statusReply;
+        }
       }
       // If model STOPped but BusinessState says the task is mid-progress, and the reply is still
       // UNFINISHED_REPLY (or blank), append a gentle note so the user knows what remains.
@@ -748,6 +750,36 @@ public class AgentService {
       log.warn("BusinessState context injection failed: {}", e.getMessage());
       return null;
     }
+  }
+
+  /**
+   * The sentence a given completion class must always carry. {@code null} means the model's own
+   * wording stands — only a verified EXECUTED transfer, or a turn with no business state, keeps the
+   * model's text untouched.
+   */
+  static String honestStatusReply(String completion) {
+    if (completion == null) {
+      return null;
+    }
+    return switch (completion) {
+      case "TASK_AWAITING_CONFIRMATION" ->
+          "I've created the request, but no money has left your account yet. Press Confirm in the"
+              + " app to authorise it.";
+      case "TASK_PARAMS_READY" ->
+          "I still need a few details before this request can be confirmed. No money has left your"
+              + " account.";
+      case "TASK_EXECUTING" ->
+          "This request is being processed right now. I'll show the final result once the bank"
+              + " responds.";
+      case "TASK_UNKNOWN_RESULT" ->
+          "The result of this operation is not confirmed yet — the bank may or may not have applied"
+              + " it. Please don't repeat it; I'm still verifying.";
+      case "TASK_FAILED" -> "The request failed. No money moved.";
+      case "TASK_REVIEW_REQUIRED" ->
+          "This request needs a manual review; no confirmed result has been recorded yet.";
+      case "TASK_CLOSED" -> "That request is closed (cancelled or replaced). No money moved.";
+      default -> null; // TASK_EXECUTED, and turns without a business state
+    };
   }
 
   /**

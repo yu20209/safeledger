@@ -320,8 +320,8 @@ public class BusinessRepository {
    * pending_action_id = ?} guard is deliberate: an older action finishing late must never overwrite
    * the state of a newer action that replaced it.
    */
-  public void syncActionStatus(UUID customerId, String sessionId, UUID actionId, String status) {
-    jdbc.update(
+  public int syncActionStatus(UUID customerId, String sessionId, UUID actionId, String status) {
+    return jdbc.update(
         "update business_state set status = ?, version = version + 1, updated_at = ?"
             + " where customer_id = ? and session_id = ? and pending_action_id = ?",
         status,
@@ -329,6 +329,40 @@ public class BusinessRepository {
         customerId,
         sessionId,
         actionId);
+  }
+
+  /**
+   * Same mirror, without needing the caller: used by the scheduled paths (expiry, recovery) that
+   * only hold the action row. Still guarded by {@code pending_action_id}, so a stale action that
+   * finishes late cannot overwrite the state of the action that replaced it.
+   */
+  public int syncStatusByActionId(UUID actionId, String status) {
+    return jdbc.update(
+        "update business_state set status = ?, version = version + 1, updated_at = ?"
+            + " where pending_action_id = ?",
+        status,
+        Timestamp.from(Instant.now()),
+        actionId);
+  }
+
+  /**
+   * Read-with-heal. If the action linked to this state already reached a terminal status but the
+   * status mirror failed to write (a crashed instance, a dropped connection), the state would keep
+   * telling the agent that the request is still waiting. The action row is the source of truth, so
+   * we reconcile before reading: the agent can never act on a state that is behind its action.
+   */
+  public Optional<BusinessState> findReconciled(UUID customerId, String sessionId) {
+    jdbc.update(
+        "update business_state s set status = a.status, version = s.version + 1, updated_at = ?"
+            + " from pending_action a"
+            + " where s.customer_id = ? and s.session_id = ? and a.id = s.pending_action_id"
+            + " and a.status in ('EXECUTED','FAILED','CANCELLED','SUPERSEDED','EXPIRED',"
+            + "'REVIEW_REQUIRED')"
+            + " and s.status <> a.status",
+        Timestamp.from(Instant.now()),
+        customerId,
+        sessionId);
+    return find(customerId, sessionId);
   }
 
   public void clear(UUID customerId, String sessionId) {

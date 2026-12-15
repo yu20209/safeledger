@@ -52,6 +52,34 @@ class AgentStateHonestyTest {
         .isFalse();
   }
 
+  @Test
+  void everyStateThatIsNotExecutedMustSaySomethingDeterministic() {
+    // 只有 EXECUTED 允许保留模型自己的措辞；其余状态都必须附上确定性的状态说明。
+    assertThat(AgentService.honestStatusReply("TASK_EXECUTED")).isNull();
+    assertThat(AgentService.honestStatusReply(null)).isNull();
+
+    for (String completion :
+        java.util.List.of(
+            "TASK_AWAITING_CONFIRMATION",
+            "TASK_PARAMS_READY",
+            "TASK_EXECUTING",
+            "TASK_UNKNOWN_RESULT",
+            "TASK_FAILED",
+            "TASK_REVIEW_REQUIRED",
+            "TASK_CLOSED")) {
+      assertThat(AgentService.honestStatusReply(completion)).as(completion).isNotBlank();
+    }
+    // 失败/待审/关闭状态不能复用“已转账成功”的措辞。
+    assertThat(AgentService.claimsCompletion(AgentService.honestStatusReply("TASK_FAILED")))
+        .isFalse();
+    assertThat(AgentService.claimsCompletion(AgentService.honestStatusReply("TASK_CLOSED")))
+        .isFalse();
+    assertThat(
+            AgentService.claimsCompletion(
+                AgentService.honestStatusReply("TASK_AWAITING_CONFIRMATION")))
+        .isFalse();
+  }
+
   private static String state(String status) {
     return AgentService.classifyBusinessStateCompletion(
         Map.of("intent", "TRANSFER", "status", status));

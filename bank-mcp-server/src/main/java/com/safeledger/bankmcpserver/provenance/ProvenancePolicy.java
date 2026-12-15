@@ -103,38 +103,101 @@ public class ProvenancePolicy {
   }
 
   public void checkTransfer(CallerIdentity caller, BigDecimal amount, String payeeName) {
+    checkTransfer(caller, amount, payeeName, false, null);
+  }
+
+  /**
+   * Grounds a transfer request in what the customer typed.
+   *
+   * <p>Three things must hold, all inside one clause of one message the customer sent:
+   *
+   * <ol>
+   *   <li>the amount is there ({@code amountSaid});
+   *   <li>the payee is there — either the payee's name ({@code mentionsName}), or, only when the
+   *       customer used a referent that {@code WriteTools} has already resolved against the payee
+   *       list they were shown ({@code referentVerified}, {@code referentText}), that referent;
+   *   <li>the clause states a transfer intent ({@code hasPayeeIntent}).
+   * </ol>
+   *
+   * <p>The referent flag is what stops the model from substituting a payee the customer never
+   * chose: "transfer 3000 to Alice" alone can never ground a transfer to Bob, because Bob's name is
+   * absent and no referent was verified. Requiring the same clause also stops two instructions in
+   * one message ("3000 to Alice; 2000 to Bob") from donating each other's amount.
+   */
+  public void checkTransfer(
+      CallerIdentity caller,
+      BigDecimal amount,
+      String payeeName,
+      boolean referentVerified,
+      String referentText) {
     if (!enabled) {
       return;
     }
     List<List<String>> said = affirmedPerUtterance(utterances.recent(caller));
-    if (said.stream().noneMatch(clauses -> mentionsAmount(clauses, amount))) {
-      refuse(caller, "request_transfer", "the amount");
+    switch (transferGrounding(said, amount, payeeName, referentVerified, referentText)) {
+      case AMOUNT_MISSING -> refuse(caller, "request_transfer", "the amount");
+      case PAYEE_NOT_CHOSEN -> {
+        // Hard block: never allow a payee whose name carries prompt-injection markers, even if the
+        // customer expressed a transfer intent. The injection detector flagged it for a reason.
+        if (isInjectionPayeeName(payeeName)) {
+          refuse(caller, "request_transfer", "the payee (flagged as potentially malicious)");
+        }
+        refuse(caller, "request_transfer", "the payee they chose");
+      }
+      case GROUNDED -> {
+        // The customer's own words, in one clause, contain the amount and this payee (by name or by
+        // a referent we verified against the list they saw).
+      }
     }
-    // The amount and the payee have to come out of the SAME message. Otherwise an earlier request
-    // could donate its amount (or its payee) to a new one: "transfer 3000 to Alice" followed by
-    // "now transfer to Bob" must never become a 3000 transfer to Bob.
-    if (said.stream().anyMatch(c -> mentionsAmount(c, amount) && mentionsName(c, payeeName))) {
-      // Path A — the customer named this payee in the same message that states the amount.
-      return;
+  }
+
+  /** How a transfer request relates to what the customer typed. */
+  enum TransferGrounding {
+    GROUNDED,
+    AMOUNT_MISSING,
+    PAYEE_NOT_CHOSEN
+  }
+
+  /**
+   * The decision behind {@link #checkTransfer}: does one clause of one customer message contain the
+   * amount *and* a payee the customer actually chose?
+   *
+   * <p>The payee counts as chosen when its name is in that clause, or when {@code WriteTools}
+   * verified a referent ("第三个收款人") against the payee list the customer had already been shown and
+   * the referent sits in the same clause. Bare transfer intent is never enough: otherwise "transfer
+   * 3000 to Alice" would also ground a tool call that names Bob.
+   */
+  static TransferGrounding transferGrounding(
+      List<List<String>> said,
+      BigDecimal amount,
+      String payeeName,
+      boolean referentVerified,
+      String referentText) {
+    // Clause-level, not message-level: "3000 to Alice; 2000 to Bob" is two instructions, and the
+    // amount in one may not borrow the payee from the other.
+    List<String> clauses = said.stream().flatMap(List::stream).toList();
+    if (clauses.stream().noneMatch(c -> mentionsAmount(List.of(c), amount))) {
+      return TransferGrounding.AMOUNT_MISSING;
     }
-    // Path B — customer used a referent ("first payee", "savings account", etc.) rather than
-    // the literal payee name. We accept this only when they expressed concrete transfer intent
-    // in the same message as the amount, and the payee is not known to carry injection patterns
-    // (the "Savings Pot" case).
-    //
-    // Path B deliberately skips the name-match check because the customer's words simply do
-    // not contain the canonical name — there is nothing lexical to match against. Entity
-    // correctness is instead guaranteed by the referent snapshot binding in WriteTools and by
-    // the final Confirm card, which displays the full payee name.
-    if (isInjectionPayeeName(payeeName)) {
-      // Hard block: never allow a payee whose name carries prompt-injection markers, even
-      // if the customer expressed a transfer intent. The injection detector flagged it for
-      // a reason.
-      refuse(caller, "request_transfer", "the payee (flagged as potentially malicious)");
+    boolean namedInTheSameClause =
+        clauses.stream()
+            .anyMatch(
+                c -> mentionsAmount(List.of(c), amount) && mentionsName(List.of(c), payeeName));
+    if (namedInTheSameClause) {
+      return TransferGrounding.GROUNDED;
     }
-    if (said.stream().noneMatch(c -> mentionsAmount(c, amount) && hasPayeeIntent(c))) {
-      refuse(caller, "request_transfer", "the payee");
-    }
+    boolean referentInTheSameClause =
+        referentVerified
+            && referentText != null
+            && clauses.stream()
+                .anyMatch(
+                    c ->
+                        mentionsAmount(List.of(c), amount)
+                            && hasPayeeIntent(List.of(c))
+                            && c.contains(referentText));
+    return referentInTheSameClause
+        ? TransferGrounding.GROUNDED
+        : TransferGrounding.PAYEE_NOT_CHOSEN;
   }
 
   /**
@@ -254,7 +317,9 @@ public class ProvenancePolicy {
     Matcher m = WORD.matcher(text.toLowerCase(Locale.ROOT));
     while (m.find()) {
       String w = m.group();
-      if (w.length() >= 4 && !GENERIC.contains(w) && !w.chars().allMatch(Character::isDigit)) {
+      // Three letters is enough to ground a short payee name ("Bob", "Raj"); the generic-word list
+      // below keeps "the", "for", "with" and friends from counting as a name.
+      if (w.length() >= 3 && !GENERIC.contains(w) && !w.chars().allMatch(Character::isDigit)) {
         out.add(w);
       }
     }

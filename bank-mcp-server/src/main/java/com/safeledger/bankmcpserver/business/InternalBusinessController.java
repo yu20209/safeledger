@@ -52,7 +52,9 @@ public class InternalBusinessController {
 
   @GetMapping
   public Object get(@RequestAttribute(IdentityFilter.ATTRIBUTE) CallerIdentity caller) {
-    return repo.find(caller.customerId(), caller.sessionId())
+    // Read-with-heal: if the linked action already reached a terminal status, the state is brought
+    // up to date here, so a failed status mirror can never make the agent act on a stale state.
+    return repo.findReconciled(caller.customerId(), caller.sessionId())
         .<Object>map(s -> s)
         .orElseGet(() -> Map.of("status", "EMPTY"));
   }

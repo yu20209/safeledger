@@ -4,7 +4,8 @@
 - 第一批整改提交：`78021fb`（v1.1：Recovery / BusinessState / 指代 / Agent 状态 / OpenAPI / node_modules）
 - 第二批整改提交：`2c87928`（v1.2：Provenance 归属、快照时序绑定、仓库整理）
 - 第三批整改提交：`c1c9212`（OpenAPI 按真实生成结果替换）、`ecbdce2`（Confirm 门控顺序修复 + 集成测试实跑）
-- CI 结果：**GitHub Actions CI #14（`ecbdce2`）全部步骤通过**（Spotless / Unit tests / Maven verify 含 Testcontainers / CDK），耗时 2m 49s
+- 第四批整改提交：v1.3（收款人子句级绑定、终态同步与读时回填、快照不再回退、全状态确定性回复），提交信息 `fix(v1.3) …`
+- CI 结果：CI #14（`ecbdce2`）全绿；v1.3 提交后由 CI 复验
 - 整改日期：2026-12-14
 - 验证环境：Windows + JDK 25 + Maven 3.9.4（本地无 Docker 守护进程，集成测试用本机 PostgreSQL 替身实跑）
 
@@ -169,26 +170,49 @@ CI 在 `mvn verify` 阶段仍失败。为了拿到可复现的证据，本机用
 
 **代码修复**：`confirm()` 门控新增第 0 步——先看动作行自身状态，非 `PENDING` 直接返回 `NOT_PENDING`（控制器仍回 `ACTION_SUPERSEDED` / `ACTION_NOT_PENDING`），只有仍处于 `PENDING` 的动作才进入 BusinessState 版本门控。这样既保留了 P0 的“旧请求不能被确认”语义，也不破坏原有对外错误码契约。
 
----
+### 12. 收款人绑定与状态一致性（v1.3）
+
+复查指出：路径 B 只用"金额 + 转账意图"放行，模型可以在用户说"给 Alice 转 3000"时错误地传 Bob；且同一句里的两个指令可以互相借用参数。
+
+| 问题 | 修改 |
+|------|------|
+| 模型可替换收款人 | `ProvenancePolicy.transferGrounding` 重写为**子句级**判定：金额与该收款人必须在**同一个子句**；收款人算作"用户已选择"只有两种情况——① 该子句里出现收款人姓名；② 该子句里出现**经过快照验证**的指代（`referentVerified` 由 `WriteTools` 在比对 `entity_ids[index] == payeeId` 之后才传入）。裸转账意图不再作为兜底 |
+| 同句两笔指令互相借参数 | `给 Alice Smith 转 3000 元；给 Bob Jones 转 2000 元` 中 `3000 + Bob` 判定为 `PAYEE_NOT_CHOSEN` |
+| 姓名匹配过严 | `significantWords` 最短词长 4 → 3，`Bob` / `Raj` 这类短名也能直接溯源（`the/for/with` 等仍在通用词表里排除） |
+| 调用顺序 | `WriteTools` 先解析指代并绑定快照，再调用 `provenance.checkTransfer(..., referentVerified, referentText)`；没有任何指代时，收款人必须由姓名溯源 |
+| 快照回退 | 删除"回退到最新快照"分支：没有早于用户消息的列表时直接 `SNAPSHOT_MISSING`，要求先重新查看收款人列表或说出收款人全名 |
+| 终态同步 | 取消、过期、Recovery 的 EXECUTED / FAILED / REVIEW_REQUIRED 全部调用统一的 `syncState(...)`（`syncStatusByActionId`，仍受 `pending_action_id` 保护） |
+| 状态写入失败的恢复 | `BusinessRepository.findReconciled`：读取 `/internal/business` 前，若关联动作已到终态而状态落后，就用动作行回填（动作行是唯一事实来源）。因此同步写入失败不会让 Agent 读到过期状态 |
+| Agent 回复 | 用确定性的 `honestStatusReply` 覆盖所有非 `EXECUTED` 状态（WAITING_CONFIRM / PARAMS_READY / CONFIRMING / UNKNOWN / FAILED / REVIEW_REQUIRED / CANCELLED-SUPERSEDED-EXPIRED）：模型宣称完成则整段替换，否则追加状态说明；只有 `EXECUTED` 保留模型措辞 |
+
+新增单元用例：
+
+| 用例 | 断言 |
+|------|------|
+| `theModelCannotSwapInAPayeeTheCustomerNeverChose` | 用户说 Alice Smith，模型传 Bob Jones → `PAYEE_NOT_CHOSEN`；传 Alice Smith → `GROUNDED` |
+| `twoInstructionsInOneMessageDoNotShareTheirParameters` | `3000 + Bob` 拒绝，`2000 + Bob` 放行 |
+| `onlyAVerifiedReferentMayStandInForThePayeesName` | 验证过的指代放行；未验证的指代拒绝 |
+| `aTransferNeedsAnAmountTheCustomerSaid` | 没有金额 → `AMOUNT_MISSING` |
+| `everyStateThatIsNotExecutedMustSaySomethingDeterministic` | 只有 EXECUTED 无追加文案；其余状态都有确定性文案且不会被判为"已完成" |
 
 ## 三、本地验证结果
 
 | 检查项 | 结果 |
 |--------|------|
-| `mvn spotless:check` | ✅ 通过（v1.2 修改后重新校验） |
+| `mvn spotless:check` | ✅ 通过（v1.3 修改后重新校验） |
 | `mvn compile`（3 模块） | ✅ 通过 |
 | `mvn test`（mock-bank-api） | ✅ 0 tests（本模块无单元测试） |
-| `mvn test`（bank-mcp-server） | ✅ 67 passed（56 → 67，新增 Referent 9 + Provenance 2） |
-| `mvn test`（agent-service） | ✅ 14 passed（10 → 14，新增 `AgentStateHonestyTest`） |
+| `mvn test`（bank-mcp-server） | ✅ 71 passed（新增 Referent 9 + Provenance 6） |
+| `mvn test`（agent-service） | ✅ 15 passed（新增 `AgentStateHonestyTest` 5 个） |
 | `mvn test`（eval） | ✅ 30 passed |
-| `mvn test`（全 5 模块，`mvn test`） | ✅ BUILD SUCCESS，共 111 个单元测试 0 失败 |
+| `mvn test`（全 5 模块，`mvn test`） | ✅ BUILD SUCCESS，共 116 个单元测试 0 失败 |
 | `mvn test-compile`（含全部 IT 源码） | ✅ 通过 |
 | `mvn package -DskipTests`（3 模块） | ✅ 通过 |
 | OpenAPI 等价验证 | ✅ 启动 `mock-bank-api` 取 `/v3/api-docs.yaml`，与提交的 `api/bank-api.yaml` 逐字节一致 |
-| 集成测试（本地 PostgreSQL 替身） | ✅ mock-bank-api 69/69（含 `OpenApiIT`）、bank-mcp-server 53/53、agent-service 40/40、eval 32（2 跳过） |
+| 集成测试（本地 PostgreSQL 替身，v1.3 全量重跑） | ✅ mock-bank-api 69/69、bank-mcp-server 53/53、agent-service 40/40、eval 32（2 跳过） |
 | `mvn verify`（Testcontainers 原版） | ⛔ 本地 Docker 守护进程不可用；由 CI 做最终确认 |
 
-> 说明：本机未安装可运行的 Docker Desktop/daemon，`mvn verify` 的集成测试阶段无法在本地执行。CI（GitHub Actions，带 Docker）是唯一可完成 `OpenApiIT`、`PendingActionIT`、`RecoveryIT` 等验证的环境。在 CI 全绿之前，不能宣称集成测试已通过。
+> 说明：本机未安装可运行的 Docker daemon，集成测试是把两个 Testcontainers 基类临时指向本机 PostgreSQL 空库跑通的（验证后已还原，未提交）。CI（GitHub Actions，带 Docker）仍是最终确认环境。
 
 ---
 
@@ -198,10 +222,10 @@ CI 在 `mvn verify` 阶段仍失败。为了拿到可复现的证据，本机用
 |----|------|
 | `OpenApiIT` 结果 | 已通过（CI #14 与本地实跑均绿） |
 | RecoveryIT / BusinessStateIT | 仍未新增独立测试类：租约与状态机由 `PendingActionIT` / `LimitsIT` / `ApprovalInvariantsIT` 间接覆盖，缺少“旧 Token / 无租约 / 并发认领”的专项目例 |
-| 快照 `sourceTurnId` | 已实现“用户说话前已存在的最新快照”时序绑定（`snapshotSeenAt`），但 `tool_snapshot` 仍未记录 turn id —— turn id 目前没有通过 MCP 请求头传递。若模型在本次 turn 内才列出列表，会回退到最新快照并记录 WARN |
-| ChatMemory 持久化 | 仍为 `InMemoryChatMemoryRepository`，服务重启会丢失自然语言历史。业务事实不受影响：BusinessState 在 PostgreSQL，且每轮推理前通过 MCP 内部接口重新注入。改用 `JdbcChatMemoryRepository` 需要给 agent-service 新增数据源、建表与部署配置，属于基础设施改动，本轮未做 |
+| 快照 `sourceTurnId` | 已实现“用户说话前已存在的最新快照”时序绑定，且不再回退到最新快照；`tool_snapshot` 仍未记录 turn id —— turn id 目前没有通过 MCP 请求头传递 |
+| ChatMemory 持久化 | 仍为 `InMemoryChatMemoryRepository`，服务重启会丢失自然语言历史。业务事实不受影响：BusinessState 在 PostgreSQL，且每轮推理前通过 MCP 内部接口重新注入（读取时还会与动作行对账） |
 | 跨实例并发 | Agent 的 turn 锁是 JVM 内 `ReentrantLock`（256 分片），多实例部署需改为数据库 Advisory Lock |
-| Provenance 跨请求参数拼接 | 已按“金额与收款人必须在同一条用户消息”收紧；这是词法级归属，不是 businessStateId + version 级别的强绑定。极端改写（同一句里既说旧金额又说新收款人）仍需靠 Confirm 卡片兜底 |
+| Provenance 归属粒度 | 已收紧到“同一子句 + 姓名或已验证指代”，取代原先的意图兜底；仍属词法级归属，不是 businessStateId + version 级别的强绑定 |
 | 单实例假设 | 当前只保证单 Agent 实例下的同 session 串行化 |
 
 ---
